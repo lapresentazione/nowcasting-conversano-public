@@ -100,16 +100,20 @@ def get_scans():
     return [download_scan(s,ts) for ts in (t-STEP,t)]
 
 def message(o, level,reason):
-    t=datetime.fromtimestamp(o["when"]/1000,ITALY).strftime("%d/%m/%Y %H:%M %Z")
+    """Avviso L1/L2 impaginato (v5.5): intestazione, dati, piede (vedi messaggi.py)."""
+    import messaggi as ms
+    t=datetime.fromtimestamp(o["when"]/1000,ITALY).strftime("%d/%m alle %H:%M")
     r=10 if level==2 else 5
     s=o["stats"][str(r)]
-    point="non disponibile" if o["point"] is None else f'{o["point"]:.2f} mm/h'
-    return (f"Radar Conversano: {reason}\nScansione: {t}\n"
-            f"Massimo entro {r} km: {s['max_mm_h']:.2f} mm/h. "
-            f"Stima cella PGL320: {point}.\n"
-            "Precipitazione stimata, non misura al suolo. Non implica un temporale. "
+    point="non disponibile" if o["point"] is None else f'{ms.num(o["point"])} mm/h'
+    return (ms.intestazione(ms.SIMBOLO.get(level,"🟠"), reason.upper(), f"Radar Conversano · scansione {t}")
+            + ms.SEP
+            + f"🌧️ Massimo entro {r} km: {ms.num(s['max_mm_h'])} mm/h\n"
+            + f"📍 Sulla stazione PGL320: {point}"
+            + ms.SEP
+            + "ℹ️ Precipitazione stimata, non misura al suolo. Non implica un temporale. "
             "Avviso sperimentale non ufficiale.\n"
-            "Radar Protezione Civile: https://mappe.protezionecivile.gov.it/it/mappe-rischi/piattaforma-radar/")
+            + ms.collegamento("https://mappe.protezionecivile.gov.it/it/mappe-rischi/piattaforma-radar/"))
 
 def main():
     p=argparse.ArgumentParser()
@@ -134,7 +138,7 @@ def main():
             chat=os.environ.get("TELEGRAM_CHAT_ID")
             if not token or not chat:raise RuntimeError("Mancano i segreti Telegram: nessun invio")
             res=requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id":chat,"text":msg,"disable_web_page_preview":True},timeout=20)
+                json={"chat_id":chat,"text":msg,"parse_mode":"HTML","disable_web_page_preview":True},timeout=20)
             res.raise_for_status()
             if not res.json().get("ok"):raise RuntimeError("Telegram non conferma invio")
         else:

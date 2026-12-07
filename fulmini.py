@@ -239,18 +239,18 @@ class Attivita:
         return self.fine.astimezone(ITALIA).strftime("%H:%M") if self.fine else ""
 
     def riga(self):
-        """Riga per i messaggi radar."""
+        """Sezione sull'attività elettrica per i messaggi radar (impaginazione v5.5)."""
+        import messaggi as ms
         if not self.disponibile:
-            return f"Attività elettrica (satellite): dati non disponibili ({self.motivo})."
+            return f"⚡ Fulmini (satellite): dati non disponibili ({ms.esc(self.motivo)})."
         n = self.conta(RAGGIO_RIGA_KM)
+        fonte = f"(satellite, dati fino alle {self.ora_fine()})"
         if n == 0:
-            return (f"Attività elettrica (satellite, ultimi {FINESTRA_MIN} min): "
-                    f"nessun lampo entro {RAGGIO_RIGA_KM} km (dati fino alle {self.ora_fine()}).")
+            return f"⚡ Nessun lampo entro {RAGGIO_RIGA_KM} km negli ultimi {FINESTRA_MIN} min {fonte}"
         v = self.piu_vicino(RAGGIO_RIGA_KM)
         lampi = "lampo" if n == 1 else "lampi"
-        return (f"Attività elettrica (satellite, ultimi {FINESTRA_MIN} min): {n} {lampi} entro "
-                f"{RAGGIO_RIGA_KM} km, il più vicino a {v['dist_km']:.0f} km a {v['direzione']} "
-                f"alle {v['ora']} (dati fino alle {self.ora_fine()}).")
+        return (f"⚡ {n} {lampi} entro {RAGGIO_RIGA_KM} km negli ultimi {FINESTRA_MIN} min {fonte}\n"
+                f"📍 Il più vicino a {v['dist_km']:.0f} km a {v['direzione']}, alle {v['ora']}")
 
     def registro(self):
         """Testo per la colonna dettaglio del registro."""
@@ -315,27 +315,33 @@ def valuta_avviso(stato, att):
     return nuovo, False
 
 
+TITOLO_AVVISO = f"ATTIVITÀ ELETTRICA ENTRO {SOGLIA_KM} KM"
+
+
 def blocco_avviso(att):
     """Righe dell'avviso di attività elettrica (senza intestazione)."""
     n30, n40 = att.conta(SOGLIA_KM), att.conta(RAGGIO_RIGA_KM)
     v = att.piu_vicino(SOGLIA_KM)
-    return (f"{n30} lampi entro {SOGLIA_KM} km negli ultimi {FINESTRA_MIN} minuti "
-            f"({n40} entro {RAGGIO_RIGA_KM} km); il più vicino a {v['dist_km']:.0f} km "
-            f"a {v['direzione']} alle {v['ora']}. Dati satellitari fino alle {att.ora_fine()}.\n"
-            f"{NOTA_SATELLITE}")
+    return (f"🔢 {n30} lampi entro {SOGLIA_KM} km negli ultimi {FINESTRA_MIN} minuti "
+            f"({n40} entro {RAGGIO_RIGA_KM} km)\n"
+            f"📍 Il più vicino a {v['dist_km']:.0f} km a {v['direzione']}, alle {v['ora']}\n"
+            f"Dati satellitari fino alle {att.ora_fine()}.")
 
 
 def testo_avviso(att, ora_scansione_ms, link):
     """Avviso autonomo di attività elettrica (la mappa radar è quella di ora_scansione_ms)."""
-    t = datetime.fromtimestamp(ora_scansione_ms / 1000, ITALIA).strftime("%d/%m/%Y %H:%M %Z")
-    return (f"Radar Conversano: attività elettrica entro {SOGLIA_KM} km\n"
-            f"{blocco_avviso(att)}\n"
-            f"Scansione: {t} (mappa radar)\n"
-            "Avviso non ufficiale.\n"
-            f"Radar Protezione Civile: {link}")
+    import messaggi as ms
+    t = datetime.fromtimestamp(ora_scansione_ms / 1000, ITALIA).strftime("%d/%m alle %H:%M")
+    return (ms.intestazione(ms.SIMBOLO["fulmini"], TITOLO_AVVISO,
+                            f"Radar Conversano · mappa radar della scansione {t}")
+            + ms.SEP + blocco_avviso(att)
+            + ms.SEP + f"ℹ️ {NOTA_SATELLITE} Avviso non ufficiale.\n"
+            + ms.collegamento(link))
 
 
 def aggiungi_avviso_a_messaggio(testo, att):
     """Unisce l'avviso di attività elettrica a un messaggio radar della stessa esecuzione."""
-    return testo.replace("\nScansione:", f"\nAVVISO ATTIVITÀ ELETTRICA entro {SOGLIA_KM} km: "
-                         f"{blocco_avviso(att)}\nScansione:", 1)
+    import messaggi as ms
+    sezione = (f"{ms.SIMBOLO['fulmini']} <b>ANCHE {TITOLO_AVVISO}</b>\n"
+               f"{blocco_avviso(att)}\n<i>{NOTA_SATELLITE}</i>")
+    return ms.inserisci_sezione(testo, sezione)

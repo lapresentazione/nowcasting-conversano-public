@@ -432,10 +432,9 @@ class AvvicinamentoTest(unittest.TestCase):
         from datetime import datetime as _dt, timezone as _tz
         scan = int(_dt(2026, 11, 23, 10, 35, tzinfo=_tz.utc).timestamp() * 1000)   # 11:35 italiane
         invio = _dt(2026, 11, 23, 10, 46, tzinfo=_tz.utc)                          # 11 minuti dopo
-        riga = arrival_line(16.0, scan, invio)
-        self.assertEqual(riga, "Arrivo stimato verso le 11:51 (fra circa 5 min), margine ±10 min.")
-        tardi = arrival_line(8.0, scan, invio)   # 11:43, già passata all'invio
-        self.assertIn("verso le 11:43", tardi)
+        self.assertEqual(arrival_line(16.0, scan, invio), ("11:51", "⏱️ Fra circa 5 min, margine ±10 min"))
+        ora, tardi = arrival_line(8.0, scan, invio)   # 11:43, già passata all'invio
+        self.assertEqual(ora, "11:43")
         self.assertIn("può essere già arrivata", tardi)
 
     def test_caso_reale_19_11(self):
@@ -461,8 +460,8 @@ class AvvicinamentoTest(unittest.TestCase):
             self.assertEqual(st["approach_scan"], latest)
             self.assertEqual(st["approach_eta_min"], 30.0)
             self.assertIn("avviso_avvicinamento=1", info)
-            self.assertIn("pioggia in avvicinamento", sent[0])
-            self.assertIn("Arrivo stimato verso le ", sent[0])
+            self.assertTrue(sent[0].startswith("🟡 <b>PIOGGIA IN ARRIVO verso le "))
+            self.assertIn("🌧️ Cella a 9 km a nord-est, massimo 3,2 mm/h", sent[0])
             self.assertIn("margine ±10 min", sent[0])
             self.assertNotIn("intervallo", sent[0])
             st2, save2, info2 = evaluate_approach(ctx, st, latest, run_dt_after(latest),
@@ -514,9 +513,9 @@ class MappaInvioTest(unittest.TestCase):
         ctx, latest = ctx_from_fixture()
         photos, texts = [], []
         send = make_sender(ctx, texts.append, lambda png, t: photos.append(t), log=lambda m: None)
-        send("Radar Conversano: pioggia entro 5 km\nScansione: x\nAltro", latest)
+        send("Titolo\nsottotitolo\n\n🌧️ dati\n\npiede", latest)
         self.assertEqual(texts, [])
-        self.assertIn("Pioggia in moto da est", photos[0])
+        self.assertIn("🌧️ dati\n🧭 Pioggia in moto da est", photos[0])
 
     def test_sender_falls_back_to_text(self):
         ctx, latest = ctx_from_fixture()
@@ -599,3 +598,79 @@ class SalvataggioStatoTest(unittest.TestCase):
         e.response = self.Resp(409)
         self.assertEqual(ar.describe_error(e), "HTTPError HTTP 409")
         self.assertEqual(ar.describe_error(ValueError("x")), "ValueError")
+
+
+class ImpaginazioneTest(unittest.TestCase):
+    """v5.5 (07/12/2026): messaggi a sezioni, simboli colorati, HTML di Telegram."""
+
+    OBS = {"when": 1793487300000, "stats": {"5": {"max_mm_h": 3.21}, "10": {"max_mm_h": 24.6}}, "point": None}
+
+    def html_valido(self, testo):
+        from html.parser import HTMLParser
+        aperti = []
+
+        class P(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                aperti.append(tag)
+
+            def handle_endtag(self, tag):
+                assert aperti and aperti.pop() == tag, tag
+        P().feed(testo)
+        self.assertEqual(aperti, [])
+        for tag in __import__("re").findall(r"</?([a-z]+)", testo):
+            self.assertIn(tag, ("b", "i", "a"))   # solo tag ammessi da Telegram
+
+    def test_livelli_e_sezioni(self):
+        from nowcasting import message
+        l1, l2 = message(self.OBS, 1, "pioggia entro 5 km"), message(self.OBS, 2, "precipitazioni intense entro 10 km")
+        self.assertTrue(l1.startswith("🟠 <b>PIOGGIA ENTRO 5 KM</b>"))
+        self.assertTrue(l2.startswith("🔴 <b>PRECIPITAZIONI INTENSE ENTRO 10 KM</b>"))
+        self.assertIn("🌧️ Massimo entro 10 km: 24,6 mm/h", l2)
+        self.assertIn("📍 Sulla stazione PGL320: non disponibile", l1)
+        self.assertEqual(len(l1.split("\n\n")), 3)
+        for t in (l1, l2):
+            self.html_valido(t)
+
+    def test_ritardo_nel_piede(self):
+        from nowcasting import message
+        from datetime import datetime as _dt, timezone as _tz
+        invio = _dt.fromtimestamp(self.OBS["when"] / 1000 + 35 * 60, _tz.utc)
+        t = late_note(message(self.OBS, 1, "pioggia entro 5 km"), self.OBS["when"], invio)
+        self.assertTrue(t.split("\n\n")[-1].endswith("⏳ Inviato 35 min dopo la scansione (recupero di scansioni arretrate)."))
+
+    def test_testo_semplice(self):
+        import messaggi as ms
+        t = ms.intestazione("🟠", "a < b & c", "sotto") + ms.SEP + ms.collegamento("https://x/?a=1&b=2")
+        self.html_valido(t)
+        self.assertEqual(ms.testo_semplice(t), "🟠 a < b & c\nsotto\n\n🔗 Radar Protezione Civile: https://x/?a=1&b=2")
+
+    def test_invio_ripiega_senza_formattazione(self):
+        import alert_runner as ar
+        chiamate = []
+
+        class R:
+            def __init__(self, code):
+                self.status_code = code
+
+            def json(self):
+                return {"ok": self.status_code == 200}
+
+        def finto_post(url, json=None, timeout=None):
+            chiamate.append(json)
+            return R(400 if "parse_mode" in json else 200)
+        import os
+        orig, env = ar.requests.post, dict(os.environ)
+        os.environ.update(TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHAT_ID="c")
+        ar.requests.post = finto_post
+        try:
+            ar.send_telegram_html("🟠 <b>X</b>\nY")
+            self.assertEqual([c.get("parse_mode") for c in chiamate], ["HTML", None])
+            self.assertEqual(chiamate[1]["text"], "🟠 X\nY")
+            chiamate.clear()
+            ar.send_telegram("METAR: vis <5 km")          # METAR: testo semplice, invariato
+            self.assertEqual(chiamate, [{"chat_id": "c", "text": "METAR: vis <5 km",
+                                         "disable_web_page_preview": True}])
+        finally:
+            ar.requests.post = orig
+            os.environ.clear()
+            os.environ.update(env)

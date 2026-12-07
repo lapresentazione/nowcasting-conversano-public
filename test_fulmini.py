@@ -97,7 +97,7 @@ class AttivitaTest(unittest.TestCase):
     def test_riga_senza_lampi(self):
         att = att_sintetica([(5, 45, 0), (25, 10, 0)])  # uno oltre 40 km, uno troppo vecchio
         self.assertEqual(att.conta(40), 0)
-        self.assertIn("nessun lampo entro 40 km", att.riga())
+        self.assertIn("⚡ Nessun lampo entro 40 km", att.riga())
 
     def test_riga_con_lampi(self):
         att = att_sintetica([(3, 25, 90), (12, 16, 0), (8, 38, 315)])
@@ -106,7 +106,7 @@ class AttivitaTest(unittest.TestCase):
         riga = att.riga()
         self.assertIn("3 lampi entro 40 km", riga)
         self.assertIn("16 km a nord", riga)
-        self.assertIn("dati fino alle", riga)
+        self.assertIn("(satellite, dati fino alle", riga)
         self.assertIn("vicino 16 km nord", att.registro())
 
     def test_registro_entro_75_km(self):
@@ -201,11 +201,10 @@ class RegolaATest(unittest.TestCase):
 
 
 class MessaggiTest(unittest.TestCase):
-    RADAR = ("Radar Conversano: pioggia entro 5 km\nScansione: 31/10/2026 23:55 CET\n"
-             "Massimo entro 5 km: 1.12 mm/h. Stima cella PGL320: 1.12 mm/h.\n"
-             "Precipitazione stimata, non misura al suolo. Non implica un temporale. "
-             "Avviso sperimentale non ufficiale.\n"
-             "Radar Protezione Civile: https://mappe.protezionecivile.gov.it/it/mappe-rischi/piattaforma-radar/")
+    # messaggio L1 reale (impaginazione v5.5) per la scansione del 31/10/2026 23:55
+    from nowcasting import message as _message
+    RADAR = _message({"when": 1793487300000, "stats": {"5": {"max_mm_h": 1.12}}, "point": 1.12},
+                     1, "pioggia entro 5 km")
 
     def att(self):
         return att_sintetica([(3, 16.3, 0), (6, 21, 10), (9, 33, 45)])
@@ -215,13 +214,17 @@ class MessaggiTest(unittest.TestCase):
         self.assertTrue(is_lightning_alert(testo))
         self.assertIn("2 lampi entro 30 km negli ultimi 20 minuti (3 entro 40 km)", testo)
         self.assertIn("non necessariamente fulmini a terra", testo)
-        self.assertIn("\nScansione:", testo)
+        self.assertTrue(testo.startswith("⚡ <b>ATTIVITÀ ELETTRICA ENTRO 30 KM</b>\n"))
+        self.assertIn("mappa radar della scansione 31/10 alle 23:55", testo)
+        self.assertTrue(testo.split("\n\n")[-1].endswith('<a href="https://x">Radar Protezione Civile</a>'))
         self.assertLessEqual(len(testo), 1024)
 
     def test_unione_al_messaggio_radar(self):
         testo = fl.aggiungi_avviso_a_messaggio(self.RADAR, self.att())
-        self.assertTrue(testo.startswith("Radar Conversano: pioggia entro 5 km\nAVVISO ATTIVITÀ ELETTRICA"))
-        self.assertIn("\nScansione: 31/10/2026 23:55", testo)
+        sez = testo.split("\n\n")
+        self.assertTrue(sez[0].startswith("🟠 <b>PIOGGIA ENTRO 5 KM</b>\nRadar Conversano · scansione 31/10 alle 23:55"))
+        self.assertTrue(sez[2].startswith("⚡ <b>ANCHE ATTIVITÀ ELETTRICA ENTRO 30 KM</b>"))
+        self.assertTrue(sez[-1].startswith("ℹ️ Precipitazione stimata"))
         self.assertLessEqual(len(testo), 1024)
 
 
@@ -243,7 +246,7 @@ class SenderTest(unittest.TestCase):
         send = make_sender(ctx, testi.append, lambda p, t: foto.append(t), log=lambda m: None, att=att)
         send(self.RADAR, 0)
         self.assertEqual(testi, [])
-        self.assertIn("Attività elettrica (satellite, ultimi 20 min): 1 lampo entro 40 km", foto[0])
+        self.assertIn("⚡ 1 lampo entro 40 km negli ultimi 20 min (satellite, dati fino alle", foto[0])
         self.assertEqual(len(ctx.lampi), 1)
 
     def test_avviso_unito_al_primo_messaggio(self):
@@ -255,21 +258,21 @@ class SenderTest(unittest.TestCase):
         send(self.RADAR, 0)
         send(self.RADAR, 0)
         self.assertTrue(avviso["inviato"])
-        self.assertIn("AVVISO ATTIVITÀ ELETTRICA", foto[0])
-        self.assertNotIn("AVVISO ATTIVITÀ ELETTRICA", foto[1])
-        self.assertIn("Attività elettrica (satellite", foto[1])
+        self.assertIn("ANCHE ATTIVITÀ ELETTRICA", foto[0])
+        self.assertNotIn("ANCHE ATTIVITÀ ELETTRICA", foto[1])
+        self.assertIn("(satellite, dati fino", foto[1])
 
     def test_avviso_autonomo_senza_riga_doppia(self):
         foto, ctx = [], FakeCtx()
         att = att_sintetica([(3, 16, 0), (6, 21, 10)])
         send = make_sender(ctx, foto.append, lambda p, t: foto.append(t), log=lambda m: None, att=att)
         send(fl.testo_avviso(att, 1793487300000, "https://x"), 0)
-        self.assertNotIn("Attività elettrica (satellite", foto[0])
+        self.assertNotIn("(satellite, dati fino", foto[0])
 
     def test_didascalia_troppo_lunga(self):
         foto, testi = [], []
         send = make_sender(FakeCtx(), testi.append, lambda p, t: foto.append(t), log=lambda m: None)
-        lungo = "Titolo\nScansione: x\n" + "a" * 1100
+        lungo = "Titolo\nsottotitolo\n\n" + "a" * 1100 + "\n\npiede"
         send(lungo, 0)
         self.assertEqual(foto, ["Titolo"])
         self.assertEqual(testi, [lungo])

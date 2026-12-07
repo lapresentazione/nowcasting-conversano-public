@@ -283,7 +283,7 @@ def late_note(message_text, when, run_dt):
     delay = (run_dt.timestamp() * 1000 - when) / 60_000
     if delay <= LATE_NOTE_MIN:
         return message_text
-    return (message_text + f"\nNota: avviso inviato {delay:.0f} min dopo la scansione "
+    return (message_text + f"\n⏳ Inviato {delay:.0f} min dopo la scansione "
             "(recupero di scansioni arretrate).")
 
 
@@ -489,20 +489,29 @@ def persist_state(token, state, sha, wait_s=None):
             pass
 
 
-def send_telegram(text):
+def send_telegram(text, html=False):
+    """Messaggio di testo; html=True per i messaggi radar impaginati (v5.5), non per il METAR."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
         raise RuntimeError("Credenziali Telegram assenti")
-    resp = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat, "text": text,
-              "disable_web_page_preview": True},
-        timeout=20,
-    )
+    import messaggi as ms
+
+    def post(testo, html):
+        dati = {"chat_id": chat, "text": testo, "disable_web_page_preview": True}
+        if html:
+            dati["parse_mode"] = "HTML"
+        return requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=dati, timeout=20)
+    resp = post(text, html)
+    if html and resp.status_code == 400:  # formattazione rifiutata: stesso testo senza formattazione
+        resp = post(ms.testo_semplice(text), False)
     # Non stampare eccezioni HTTP: gli URL di richiesta contengono il token.
     if resp.status_code != 200 or not resp.json().get("ok"):
         raise RuntimeError(f"Telegram non conferma l'invio (HTTP {resp.status_code})")
+
+
+def send_telegram_html(text):
+    send_telegram(text, html=True)
 
 
 # --------------------------------------------------------------------- main
@@ -534,32 +543,42 @@ def approach_allowed(state, scan_time, cella=None):
 
 
 def arrival_line(arrivo_min, when, run_dt):
-    """Ora d'arrivo stimata e minuti contati dall'invio (v5.4)."""
+    """(ora d'arrivo HH:MM, riga sui minuti contati dall'invio) - v5.4, impaginata v5.5."""
     arrivo_ms = when + arrivo_min * 60_000
     ora = datetime.fromtimestamp(arrivo_ms / 1000, ITALY).strftime("%H:%M")
     da_ora = round((arrivo_ms - run_dt.timestamp() * 1000) / 60_000)
     margine = f"margine ±{APPROACH_MARGIN_MIN} min"
     if da_ora > 0:
-        return f"Arrivo stimato verso le {ora} (fra circa {da_ora} min), {margine}."
-    return (f"Arrivo stimato verso le {ora} ({margine}): la pioggia può essere "
-            "già arrivata o in arrivo.")
+        return ora, f"⏱️ Fra circa {da_ora} min, {margine}"
+    return ora, f"⏱️ Ora già passata all'invio ({margine}): la pioggia può essere già arrivata o in arrivo"
 
 
 def approach_message(cella, moto, when, run_dt):
     import movimento as mv
-    t = datetime.fromtimestamp(when / 1000, ITALY).strftime("%d/%m/%Y %H:%M %Z")
+    import messaggi as ms
+    t = datetime.fromtimestamp(when / 1000, ITALY).strftime("%d/%m alle %H:%M")
     n = len(moto["vettori_kmh"])
     concordi = round(cella["quota_concordi"] * n)
-    testo = (f"Radar Conversano: pioggia in avvicinamento\n"
-             f"Cella a {cella['dist_km']:.0f} km a {mv.punto_cardinale(cella['direzione_gradi'])}, "
-             f"massimo {cella['max_mm_h']:.1f} mm/h, {mv.descrivi_moto(moto)}.\n"
-             f"{arrival_line(cella['arrivo_min'], when, run_dt)} "
-             f"{concordi} stime su {n} la danno in arrivo.\n"
-             f"Scansione: {t}\n"
-             "Stima sperimentale: la cella può cambiare direzione, intensificarsi o dissolversi. "
+    ora, riga_arrivo = arrival_line(cella["arrivo_min"], when, run_dt)
+    testo = (ms.intestazione(ms.SIMBOLO["avvicinamento"], f"PIOGGIA IN ARRIVO verso le {ora}",
+                             f"Radar Conversano · scansione {t}")
+             + ms.SEP
+             + f"{riga_arrivo}\n"
+             f"🌧️ Cella a {cella['dist_km']:.0f} km a {mv.punto_cardinale(cella['direzione_gradi'])}, "
+             f"massimo {ms.num(cella['max_mm_h'])} mm/h\n"
+             f"{riga_moto(moto)}\n"
+             f"🎯 {concordi} stime su {n} la danno in arrivo"
+             + ms.SEP
+             + "ℹ️ Stima sperimentale: la cella può cambiare direzione, intensificarsi o dissolversi. "
              "Avviso non ufficiale.\n"
-             f"Radar Protezione Civile: {RADAR_LINK}")
+             + ms.collegamento(RADAR_LINK))
     return late_note(testo, when, run_dt)
+
+
+def riga_moto(moto):
+    import movimento as mv
+    d = mv.descrivi_moto(moto)
+    return f"🧭 Pioggia {d}" if d.startswith("in moto") else "🧭 Moto della pioggia non stimabile"
 
 
 class RadarContext:
@@ -627,7 +646,7 @@ FRASE_NO_TEMPORALE = "Non implica un temporale. "  # vedi nowcasting.message()
 
 
 def is_lightning_alert(text):
-    return text.split("\n", 1)[0].startswith("Radar Conversano: attività elettrica")
+    return fl.TITOLO_AVVISO in text.split("\n", 1)[0]
 
 
 def make_sender(ctx, text_sender, photo_sender, log=print, att=None, avviso=None):
@@ -637,6 +656,8 @@ def make_sender(ctx, text_sender, photo_sender, log=print, att=None, avviso=None
     avviso: {"pendente": bool, "inviato": bool}; se pendente, il primo messaggio radar
     inviato include l'avviso di attività elettrica e "inviato" diventa True.
     """
+    import messaggi as ms
+
     def send(text, when):
         unito = False
         if att is not None and not is_lightning_alert(text):
@@ -644,7 +665,7 @@ def make_sender(ctx, text_sender, photo_sender, log=print, att=None, avviso=None
                 text = fl.aggiungi_avviso_a_messaggio(text, att)
                 unito = True
             else:
-                text = text.replace("\nScansione:", f"\n{att.riga()}\nScansione:", 1)
+                text = ms.inserisci_sezione(text, att.riga())
         # Con lampi entro 40 km la frase del radar "Non implica un temporale" non vale più
         # (scelta di Michele, 01/11/2026).
         if att is not None and att.disponibile and att.conta(fl.RAGGIO_RIGA_KM) > 0:
@@ -653,9 +674,9 @@ def make_sender(ctx, text_sender, photo_sender, log=print, att=None, avviso=None
         png = None
         try:
             png, moto = ctx.map_png(when, "Radar Conversano PGL320", lampi=lampi)
-            if moto and "Cella a " not in text:  # l'avviso di avvicinamento ha già il moto
-                import movimento as mv
-                text = text.replace("\nScansione:", f"\nPioggia {mv.descrivi_moto(moto)}.\nScansione:", 1)
+            if moto and "Cella a " not in text and not is_lightning_alert(text):
+                # l'avviso di avvicinamento ha già il moto; quello dei fulmini non lo usa
+                text = ms.aggiungi_al_corpo(text, riga_moto(moto))
         except Exception as error:
             log(f"Mappa non prodotta: {type(error).__name__}")
             png = None
@@ -681,12 +702,17 @@ def send_telegram_photo(png, caption):
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
         raise RuntimeError("Credenziali Telegram assenti")
-    resp = requests.post(
-        f"https://api.telegram.org/bot{token}/sendPhoto",
-        data={"chat_id": chat, "caption": caption[:1024]},
-        files={"photo": ("radar.png", png, "image/png")},
-        timeout=30,
-    )
+    import messaggi as ms
+
+    def post(testo, html):
+        dati = {"chat_id": chat, "caption": testo[:1024]}
+        if html:
+            dati["parse_mode"] = "HTML"
+        return requests.post(f"https://api.telegram.org/bot{token}/sendPhoto", data=dati,
+                             files={"photo": ("radar.png", png, "image/png")}, timeout=30)
+    resp = post(caption, True)
+    if resp.status_code == 400:  # formattazione rifiutata: stessa didascalia senza formattazione
+        resp = post(ms.testo_semplice(caption), False)
     if resp.status_code != 200 or not resp.json().get("ok"):
         raise RuntimeError(f"Telegram non conferma la foto (HTTP {resp.status_code})")
 
@@ -822,7 +848,7 @@ def main():
                 if args.dry_run:
                     send = make_sender(ctx, sent_dry.append, lambda png, t: sent_dry.append(t), att=att)
                 else:
-                    send = make_sender(ctx, send_telegram, send_telegram_photo, att=att)
+                    send = make_sender(ctx, send_telegram_html, send_telegram_photo, att=att)
                 try:
                     send(fl.testo_avviso(att, latest, RADAR_LINK), latest)
                     note += "; avviso_fulmini=1"
@@ -884,7 +910,7 @@ def main():
                     print(f"Mappa salvata: {path}")
             send = make_sender(ctx, dry_text, dry_photo, att=att, avviso=avviso)
         else:
-            send = make_sender(ctx, send_telegram, send_telegram_photo, att=att, avviso=avviso)
+            send = make_sender(ctx, send_telegram_html, send_telegram_photo, att=att, avviso=avviso)
         try:
             next_state, should_save, rows = process_scans(
                 state, obs, new_times, run_dt, base, send)
