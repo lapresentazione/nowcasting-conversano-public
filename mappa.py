@@ -43,8 +43,13 @@ def _a_km(geo, r_st, c_st, lon, lat):
     return (col - c0 - 0.5) - c_st, r_st - (row - r0 - 0.5)
 
 
-def disegna(campo, r_st, c_st, geo, titolo, moto=None, celle=(), raggio=50, lampi=None):
-    """Restituisce i byte PNG della mappa."""
+def disegna(campo, r_st, c_st, geo, titolo, moto=None, celle=(), raggio=50, lampi=None,
+            scansione_ms=None):
+    """Restituisce i byte PNG della mappa.
+
+    Con scansione_ms (v5.4) l'etichetta delle celle in arrivo riporta l'ora d'arrivo
+    stimata; senza, i minuti dalla scansione e l'intervallo del moto come prima.
+    """
     h = raggio
     sub = campo[r_st - h:r_st + h + 1, c_st - h:c_st + h + 1]
     fig, ax = plt.subplots(figsize=(6.4, 6.4), dpi=110)
@@ -84,7 +89,15 @@ def disegna(campo, r_st, c_st, geo, titolo, moto=None, celle=(), raggio=50, lamp
         x, y = c["punto_km"]
         lo, hi = c["arrivo_range_min"]
         ax.plot(x, y, "o", ms=6, mfc="none", mec="black", mew=1.5)
-        ax.annotate(f"arrivo ~{c['arrivo_min']:.0f} min\n({lo:.0f}-{hi:.0f})", (x, y),
+        if scansione_ms is not None:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            ora = datetime.fromtimestamp((scansione_ms + c["arrivo_min"] * 60_000) / 1000,
+                                         ZoneInfo("Europe/Rome")).strftime("%H:%M")
+            etichetta = f"arrivo verso\nle {ora}"
+        else:
+            etichetta = f"arrivo ~{c['arrivo_min']:.0f} min\n({lo:.0f}-{hi:.0f})"
+        ax.annotate(etichetta, (x, y),
                     xytext=(-60 if x > 15 else 6, -22 if y > -35 else 8),
                     textcoords="offset points", fontsize=8, fontweight="bold",
                     bbox=dict(boxstyle="round,pad=0.2", fc="white", alpha=0.85))

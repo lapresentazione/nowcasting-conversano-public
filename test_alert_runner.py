@@ -317,7 +317,8 @@ if __name__ == "__main__":
 import numpy as np
 import movimento as mv
 from alert_runner import (approach_allowed, evaluate_approach, make_sender,
-                          RadarContext, APPROACH_COOLDOWN_MS)
+                          RadarContext, APPROACH_COOLDOWN_MS, APPROACH_EXPIRY_MIN,
+                          APPROACH_EXPIRY_MIN_MMH)
 
 FIXTURE = "test_sri_2026-10-30_2220-2250.npz"  # scansioni reali 22:20-22:50 del 30/10/2026
 
@@ -403,6 +404,48 @@ class AvvicinamentoTest(unittest.TestCase):
         self.assertTrue(approach_allowed(s2, T0 + APPROACH_COOLDOWN_MS + STEP))
         self.assertTrue(approach_allowed(dict(s2, last_alert_scan=T0 + STEP), T0 + 2 * STEP))
 
+    def test_avviso_scaduto_v54(self):
+        """Pausa chiusa prima se l'avviso precedente è scaduto e la nuova cella è >= 2 mm/h."""
+        MIN = 60_000
+        s = dict(DEFAULT, approach_scan=T0, approach_eta_min=56.0)  # caso reale 23/11 09:45
+        forte, debole = {"max_mm_h": 5.2}, {"max_mm_h": 1.0}
+        # 23/11 11:35: 110 minuti dopo, arrivo stimato + 45 = 101 minuti -> ammesso
+        self.assertTrue(approach_allowed(s, T0 + 110 * MIN, forte))
+        self.assertFalse(approach_allowed(s, T0 + 110 * MIN, debole))
+        # prima della scadenza: ancora in pausa, anche con cella forte
+        self.assertFalse(approach_allowed(s, T0 + 100 * MIN, forte))
+        # senza la cella (chiamata vecchio stile) vale la sola pausa
+        self.assertFalse(approach_allowed(s, T0 + 110 * MIN))
+        # stato senza approach_eta_min (salvato prima della v5.4): sola pausa di 120 minuti
+        vecchio = dict(DEFAULT, approach_scan=T0)
+        self.assertFalse(approach_allowed(vecchio, T0 + 110 * MIN, forte))
+        self.assertTrue(approach_allowed(vecchio, T0 + APPROACH_COOLDOWN_MS + STEP, debole))
+        # mai durante un episodio attivo
+        self.assertFalse(approach_allowed(dict(s, active=True), T0 + 110 * MIN, forte))
+        # soglia esatta: 2 mm/h ammesso, scadenza esatta non ammessa (serve "più di")
+        self.assertTrue(approach_allowed(s, T0 + 110 * MIN, {"max_mm_h": APPROACH_EXPIRY_MIN_MMH}))
+        self.assertFalse(approach_allowed(s, T0 + (56 + APPROACH_EXPIRY_MIN) * MIN, forte))
+
+    def test_arrival_line_dall_invio(self):
+        """v5.4: ora d'arrivo e minuti contati dall'invio, non dalla scansione."""
+        from alert_runner import arrival_line
+        from datetime import datetime as _dt, timezone as _tz
+        scan = int(_dt(2026, 11, 23, 10, 35, tzinfo=_tz.utc).timestamp() * 1000)   # 11:35 italiane
+        invio = _dt(2026, 11, 23, 10, 46, tzinfo=_tz.utc)                          # 11 minuti dopo
+        riga = arrival_line(16.0, scan, invio)
+        self.assertEqual(riga, "Arrivo stimato verso le 11:51 (fra circa 5 min), margine ±10 min.")
+        tardi = arrival_line(8.0, scan, invio)   # 11:43, già passata all'invio
+        self.assertIn("verso le 11:43", tardi)
+        self.assertIn("può essere già arrivata", tardi)
+
+    def test_caso_reale_19_11(self):
+        """19/11: avviso alle 17:45 con arrivo stimato 41 min; cella delle 19:15 (3,0 mm/h)."""
+        MIN = 60_000
+        s = dict(DEFAULT, approach_scan=T0, approach_eta_min=41.0)
+        self.assertFalse(approach_allowed(s, T0 + 80 * MIN, {"max_mm_h": 6.2}))   # 19:05: 80 <= 86
+        self.assertTrue(approach_allowed(s, T0 + 90 * MIN, {"max_mm_h": 3.0}))    # 19:15
+        self.assertFalse(approach_allowed(s, T0 + 100 * MIN, {"max_mm_h": 0.6}))  # 19:25, debole
+
     def test_evaluate_sends_once(self):
         ctx, latest = ctx_from_fixture()
         sent = []
@@ -416,9 +459,12 @@ class AvvicinamentoTest(unittest.TestCase):
                                                lambda t, w: sent.append(t))
             self.assertTrue(save)
             self.assertEqual(st["approach_scan"], latest)
+            self.assertEqual(st["approach_eta_min"], 30.0)
             self.assertIn("avviso_avvicinamento=1", info)
             self.assertIn("pioggia in avvicinamento", sent[0])
-            self.assertIn("Arrivo stimato fra circa 30 min", sent[0])
+            self.assertIn("Arrivo stimato verso le ", sent[0])
+            self.assertIn("margine ±10 min", sent[0])
+            self.assertNotIn("intervallo", sent[0])
             st2, save2, info2 = evaluate_approach(ctx, st, latest, run_dt_after(latest),
                                                   lambda t, w: sent.append(t))
             self.assertFalse(save2)

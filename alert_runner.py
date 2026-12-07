@@ -63,6 +63,22 @@ Versione 5.1 (09/11/2026, dalla verifica settimanale del 02-08/11, su richiesta 
 - salvataggio dello stato (09/11/2026): se GitHub rifiuta la scrittura, rilegge lo stato
   e riprova una volta dopo pochi secondi; nel registro compaiono il codice HTTP
   dell'errore e l'eventuale secondo tentativo riuscito ("salvataggio_ritentato=HTTP NNN").
+
+Versione 5.4 (07/12/2026, dalla verifica settimanale del 07/12, su richiesta di Michele):
+- pausa dell'avviso di avvicinamento: resta di APPROACH_COOLDOWN_MS (120 minuti), ma si
+  chiude prima se l'arrivo stimato dell'avviso precedente è passato da più di
+  APPROACH_EXPIRY_MIN (45) minuti senza avvisi L1/L2 (l'avviso è "scaduto") e la nuova
+  cella ha un massimo di almeno APPROACH_EXPIRY_MIN_MMH (2 mm/h). Simulato sul registro
+  09/11-07/12: avvisi da 24 a 27, arrivi nuovi annunciati da 18 a 20 su 40; recuperati
+  gli arrivi del 19/11 19:30 e del 23/11 11:50, bloccati dalla pausa;
+- stato: nuovo campo facoltativo "approach_eta_min" (arrivo stimato dell'ultimo avviso,
+  in minuti); senza il campo vale la sola pausa di 120 minuti, come prima.
+- messaggio di avvicinamento: l'arrivo è indicato come ora ("verso le 14:35") e come minuti
+  contati dall'invio, non più dalla scansione (il messaggio parte in mediana 11 minuti dopo
+  la scansione), con un margine di ±APPROACH_MARGIN_MIN minuti ricavato dagli avvisi colti
+  30/10-07/12 (16 su 26 entro ±10 minuti) al posto dell'intervallo del moto. Se l'ora
+  stimata è già passata all'invio, il messaggio dice che la pioggia può essere già arrivata.
+  Sulla mappa l'etichetta della cella riporta l'ora d'arrivo. Il registro resta invariato.
 """
 import argparse
 import base64
@@ -93,6 +109,11 @@ MISSING = "scansione mancante"
 # avviso L1/L2 (l'episodio annunciato si è concretizzato) oppure se sono passati
 # almeno APPROACH_COOLDOWN_MS (l'annuncio precedente non si è concretizzato).
 APPROACH_COOLDOWN_MS = 120 * 60_000
+# v5.4: la pausa si chiude prima se l'avviso precedente è scaduto (arrivo stimato passato
+# da più di APPROACH_EXPIRY_MIN minuti) e la nuova cella ha almeno APPROACH_EXPIRY_MIN_MMH.
+APPROACH_EXPIRY_MIN = 45
+APPROACH_EXPIRY_MIN_MMH = 2.0
+APPROACH_MARGIN_MIN = 10  # margine dichiarato sull'ora d'arrivo (v5.4, dagli avvisi colti)
 MOTION_FRAMES = 7  # scansioni a 5 minuti usate per il moto (30 minuti)
 RADAR_LINK = "https://mappe.protezionecivile.gov.it/it/mappe-rischi/piattaforma-radar/"
 INSUFFICIENT = ("scansioni non consecutive", "copertura o cella locale insufficiente",
@@ -488,11 +509,13 @@ def send_telegram(text):
 
 # ------------------------------------------------- moto, avvicinamento, mappa
 
-def approach_allowed(state, scan_time):
+def approach_allowed(state, scan_time, cella=None):
     """Un solo avviso di avvicinamento per episodio.
 
     Mai durante un episodio L1/L2 attivo. Ammesso se non ce ne sono stati, se dopo
     l'ultimo c'è stato un avviso L1/L2, o se sono passati APPROACH_COOLDOWN_MS.
+    v5.4: ammesso anche se l'avviso precedente è scaduto (arrivo stimato + APPROACH_EXPIRY_MIN
+    minuti già passati) e la nuova cella ha almeno APPROACH_EXPIRY_MIN_MMH.
     """
     if state.get("active"):
         return False
@@ -501,20 +524,37 @@ def approach_allowed(state, scan_time):
         return True
     if int(state.get("last_alert_scan", 0)) > last:
         return True
-    return scan_time - last > APPROACH_COOLDOWN_MS
+    if scan_time - last > APPROACH_COOLDOWN_MS:
+        return True
+    eta = state.get("approach_eta_min")
+    if eta is None or cella is None:
+        return False
+    scaduto = scan_time - last > (float(eta) + APPROACH_EXPIRY_MIN) * 60_000
+    return scaduto and float(cella.get("max_mm_h", 0)) >= APPROACH_EXPIRY_MIN_MMH
+
+
+def arrival_line(arrivo_min, when, run_dt):
+    """Ora d'arrivo stimata e minuti contati dall'invio (v5.4)."""
+    arrivo_ms = when + arrivo_min * 60_000
+    ora = datetime.fromtimestamp(arrivo_ms / 1000, ITALY).strftime("%H:%M")
+    da_ora = round((arrivo_ms - run_dt.timestamp() * 1000) / 60_000)
+    margine = f"margine ±{APPROACH_MARGIN_MIN} min"
+    if da_ora > 0:
+        return f"Arrivo stimato verso le {ora} (fra circa {da_ora} min), {margine}."
+    return (f"Arrivo stimato verso le {ora} ({margine}): la pioggia può essere "
+            "già arrivata o in arrivo.")
 
 
 def approach_message(cella, moto, when, run_dt):
     import movimento as mv
     t = datetime.fromtimestamp(when / 1000, ITALY).strftime("%d/%m/%Y %H:%M %Z")
-    lo, hi = cella["arrivo_range_min"]
     n = len(moto["vettori_kmh"])
     concordi = round(cella["quota_concordi"] * n)
     testo = (f"Radar Conversano: pioggia in avvicinamento\n"
              f"Cella a {cella['dist_km']:.0f} km a {mv.punto_cardinale(cella['direzione_gradi'])}, "
              f"massimo {cella['max_mm_h']:.1f} mm/h, {mv.descrivi_moto(moto)}.\n"
-             f"Arrivo stimato fra circa {cella['arrivo_min']:.0f} min "
-             f"(intervallo {lo:.0f}-{hi:.0f} min); {concordi} stime su {n} la danno in arrivo.\n"
+             f"{arrival_line(cella['arrivo_min'], when, run_dt)} "
+             f"{concordi} stime su {n} la danno in arrivo.\n"
              f"Scansione: {t}\n"
              "Stima sperimentale: la cella può cambiare direzione, intensificarsi o dissolversi. "
              "Avviso non ufficiale.\n"
@@ -579,7 +619,7 @@ class RadarContext:
         ora = datetime.fromtimestamp(when / 1000, ITALY).strftime("%d/%m/%Y %H:%M")
         import movimento as mv
         full = f"{titolo} – scansione {ora}\npioggia {mv.descrivi_moto(moto)}"
-        return mappa.disegna(campo, r, cc, geo, full, moto, cl, lampi=lampi), moto
+        return mappa.disegna(campo, r, cc, geo, full, moto, cl, lampi=lampi, scansione_ms=when), moto
 
 
 CAPTION_MAX = 1024  # limite Telegram per la didascalia di una foto
@@ -674,10 +714,11 @@ def evaluate_approach(ctx, state, latest, run_dt, send_approach):
     if any(c["dist_km"] <= mv.RAGGIO_PASSAGGIO for c in cl):
         # la pioggia è già entro 5 km: non è più "in avvicinamento" (v5.1)
         return state, False, info + "; avviso_avvicinamento=0 (pioggia già entro 5 km)"
-    if not approach_allowed(state, latest):
+    if not approach_allowed(state, latest, cella):
         return state, False, info + "; avviso_avvicinamento=0 (già inviato o episodio in corso)"
     send_approach(approach_message(cella, moto, latest, run_dt), latest)
-    new_state = dict(state, approach_scan=latest)
+    new_state = dict(state, approach_scan=latest,
+                     approach_eta_min=round(float(cella["arrivo_min"]), 1))
     return new_state, True, info + "; avviso_avvicinamento=1"
 
 

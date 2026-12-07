@@ -12,6 +12,8 @@ Progetto sperimentale per osservare le precipitazioni stimate dal radar della Pr
 
 **Regole aggiornate il 09/11/2026** (dalla verifica della settimana 02-08/11): un episodio L1/L2 si chiude dopo 20 minuti (4 scansioni) sotto soglia, non più 10, così uno scroscio che si interrompe brevemente non produce un nuovo avviso; l'avviso di avvicinamento non parte se una cella di pioggia è già entro 5 km.
 
+**Regola aggiornata il 07/12/2026** (dalla verifica settimanale del 07/12): dopo un avviso di avvicinamento resta una pausa di 120 minuti, ma se l'arrivo annunciato è passato da più di 45 minuti senza che la pioggia sia arrivata, l'avviso è considerato scaduto e una nuova cella di almeno 2 mm/h può dare un nuovo avviso. Prima la pausa bloccava anche la cella che arrivava davvero (casi del 19/11 e del 23/11). Nel messaggio di avvicinamento l'arrivo è ora indicato come ora ("verso le 14:35") e come minuti contati dall'invio, con un margine di ±10 minuti ricavato dagli avvisi verificati: prima i minuti erano contati dall'ora della scansione, che precede l'invio di circa 11 minuti. Sulla mappa l'etichetta della cella riporta l'ora d'arrivo.
+
 Il workflow di sorveglianza si trova in `.github/workflows/radar-watch.yml`: legge due scansioni SRI, invia messaggi **solo se** trova un episodio che raggiunge le soglie sperimentali e aggiorna lo stato dell'episodio in `state/stato_avvisi.json`. Il registro di stato è pubblico (timestamp e livelli, non segreti). Gli altri workflow servono per i test:
 
 - **Radar Conversano - prova manuale**: legge due scansioni radar senza inviare notifiche.
