@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "active": true,
-  "level": 2,
-  "quiet": 2,
-  "last_scan": 1797060900000,
+  "active": false,
+  "level": 0,
+  "quiet": 0,
+  "last_scan": 1797061500000,
   "last_alert_scan": 1797054300000,
   "approach_scan": 1797051900000,
   "lightning_active": false,
