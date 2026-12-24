@@ -674,3 +674,303 @@ class ImpaginazioneTest(unittest.TestCase):
             ar.requests.post = orig
             os.environ.clear()
             os.environ.update(env)
+
+
+class ErroriRadarTest(unittest.TestCase):
+    """v5.6 (24/12/2026): tentativi, motivo nel registro, fallimento solo oltre 30 minuti."""
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, dati=None, content=b""):
+            self.dati, self.content = dati, content
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.dati
+
+    class Sessione:
+        """Risponde all'elenco e al download con le risposte indicate."""
+
+        def __init__(self, elenco=None, download=None, file=None):
+            self.elenco, self.download, self.file = elenco, download, file
+
+        def get(self, url, **k):
+            return self.elenco if "findLast" in url else self.file
+
+        def post(self, url, **k):
+            return self.download
+
+    def setUp(self):
+        import os
+        import alert_runner as ar
+        self.ar, self.env = ar, dict(os.environ)
+        self.orig = {n: getattr(ar, n) for n in (
+            "new_session", "last_product_time", "download_raw", "observe", "read_log_text", "append_log",
+            "load_state", "persist_state", "start_lightning", "send_telegram_html", "RADAR_RETRY_WAIT_S", "RadarContext",
+            "RADAR_RETRY_BUDGET_S")}
+        ar.RADAR_RETRY_WAIT_S = 0
+
+    def tearDown(self):
+        import os
+        for n, v in self.orig.items():
+            setattr(self.ar, n, v)
+        os.environ.clear()
+        os.environ.update(self.env)
+
+    # --- motivi precisi
+
+    def elenco(self, dati):
+        from nowcasting import last_product_time
+        return last_product_time(self.Sessione(elenco=self.Resp(dati)))
+
+    def test_motivi_elenco(self):
+        import time
+        from nowcasting import ErroreRadar
+        ora = int(time.time() * 1000)
+        casi = [({"lastProducts": []}, "elenco SRI vuoto"), ({}, "elenco SRI vuoto"),
+                ([], "elenco SRI in formato inatteso"),
+                ({"lastProducts": [{"productType": "VMI;x"}]}, "elenco con un altro prodotto (VMI_x)"),
+                ({"lastProducts": [{"productType": "SRI"}]}, "elenco SRI senza ora della scansione"),
+                ({"lastProducts": [{"productType": "SRI", "time": ora - 47 * 60_000}]},
+                 "ultima scansione in elenco vecchia di 47 min (limite 25)"),
+                ({"lastProducts": [{"productType": "SRI", "time": ora + 10 * 60_000}]},
+                 "ultima scansione in elenco nel futuro di 10 min")]
+        for dati, atteso in casi:
+            with self.assertRaises(ErroreRadar) as c:
+                self.elenco(dati)
+            self.assertEqual(str(c.exception), atteso)
+        buona = ora - 8 * 60_000
+        self.assertEqual(self.elenco({"lastProducts": [{"productType": "SRI", "time": buona}]}), buona)
+
+    def test_motivi_download_senza_url(self):
+        from nowcasting import ErroreRadar, download_raw
+        ok = "https://x.s3.eu-south-1.amazonaws.com/f?X-Amz-Signature=segreto"
+        casi = [({}, None, "indirizzo del file radar assente"), ({"url": None}, None, "indirizzo del file radar assente"),
+                ({"url": "https://altro.it/f?firma=segreto"}, None, "indirizzo del file radar non autorizzato (altro.it)"),
+                ({"url": ok}, b"123", "file radar di dimensione inattesa (3 byte)")]
+        for dati, contenuto, atteso in casi:
+            with self.assertRaises(ErroreRadar) as c:
+                download_raw(self.Sessione(download=self.Resp(dati), file=self.Resp(content=contenuto)), 0)
+            self.assertEqual(str(c.exception), atteso)
+            self.assertNotIn("segreto", str(c.exception))
+        buono = b"x" * 2000
+        self.assertEqual(download_raw(self.Sessione(download=self.Resp({"url": ok}), file=self.Resp(content=buono)), 0), buono)
+
+    # --- tentativi
+
+    def sequenza(self, *esiti):
+        esiti, viste = list(esiti), []
+
+        def f(sessione):
+            viste.append(sessione)
+            e = esiti.pop(0)
+            if isinstance(e, Exception):
+                raise e
+            return e
+        return f, viste
+
+    def test_riesce_al_terzo_tentativo(self):
+        import requests
+        self.ar.new_session = lambda: "nuova"
+        f, viste = self.sequenza(self.ar.ErroreRadar("elenco SRI vuoto"), requests.ConnectionError("https://segreto"), 7)
+        r = self.ar.RadarRetry()
+        self.assertEqual(r.run(f, "prima"), 7)
+        self.assertEqual(viste, ["prima", "nuova", "nuova"])
+        self.assertEqual(r.note(), "radar_tentativi_falliti=2 (elenco SRI vuoto | ConnectionError)")
+
+    def test_tre_errori_e_altri_errori(self):
+        f, viste = self.sequenza(*[self.ar.ErroreRadar("elenco SRI vuoto")] * 3)
+        r = self.ar.RadarRetry()
+        with self.assertRaises(self.ar.ErroreRadar):
+            r.run(f, "s")
+        self.assertEqual((len(viste), r.note()), (3, "radar_tentativi_falliti=3 (elenco SRI vuoto)"))
+        f, viste = self.sequenza(TypeError("difetto del programma"))
+        with self.assertRaises(TypeError):       # un difetto del programma non si ripete
+            self.ar.RadarRetry().run(f, "s")
+        self.assertEqual(len(viste), 1)
+
+    def test_tempo_massimo(self):
+        self.ar.RADAR_RETRY_BUDGET_S = -1
+        f, viste = self.sequenza(*[self.ar.ErroreRadar("x")] * 3)
+        with self.assertRaises(self.ar.ErroreRadar):
+            self.ar.RadarRetry().run(f, "s")
+        self.assertEqual(len(viste), 1)
+
+    def test_ultima_lettura(self):
+        testo = append_csv("", [
+            {"run_utc": "2026-12-24T14:05:37Z", "esito": "ok"},
+            {"run_utc": "2026-12-24T14:08:00Z", "esito": "nessuna_novita"},
+            {"run_utc": "2026-12-24T14:15:48Z", "esito": "errore_radar"}])
+        self.assertEqual(self.ar.last_radar_read(testo), datetime(2026, 12, 24, 14, 8, tzinfo=timezone.utc))
+        self.assertIsNone(self.ar.last_radar_read(""))
+
+    # --- esecuzione completa con --notify
+
+    def esegui(self, minuti_fa, elenco=None, osserva=None, modo="--notify", att=None, stato=None,
+               invio=None, salva=None, leggi=None):
+        """Esegue main(); restituisce (eccezione o None, righe di registro scritte)."""
+        import contextlib
+        import os
+        import sys
+        from datetime import timedelta
+        ar, righe = self.ar, []
+        os.environ.update(GITHUB_TOKEN="t", GITHUB_REPOSITORY="a/b", GITHUB_EVENT_NAME="prova")
+        ar.new_session = lambda: "s"
+        ar.start_lightning = lambda run_dt: type("A", (), {
+            "risultato": lambda self, ora: att or ar.fl.Attivita.non_disponibile("prova")})()
+        self.inviati, self.salvati = [], []
+        ar.load_state = leggi or (lambda token: (dict(DEFAULT, **(stato or {})), "sha"))
+        ar.persist_state = salva or (lambda token, s, sha: self.salvati.append((s, sha)))
+        ar.send_telegram_html = invio or self.inviati.append
+        ar.append_log = lambda token, rows, run_dt: righe.extend(dict(r) for r in rows)
+        adesso = datetime.now(timezone.utc)
+
+        def registro(token, path):
+            if minuti_fa is None:
+                raise RuntimeError("registro non leggibile")
+            t = adesso - timedelta(minutes=minuti_fa)
+            return append_csv("", [{"run_utc": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "esito": "ok"}]) \
+                if path == log_path(t) else ""
+        ar.read_log_text = registro
+        self.scansione = int(adesso.timestamp() * 1000) // STEP * STEP - STEP
+        ar.last_product_time = elenco or (lambda s: self.scansione)
+        ar.download_raw = lambda s, when: b""
+        stats = {r: {"coverage": 1.0, "max_mm_h": 0.0, "cells_ge_1": 0, "cells_ge_5": 0, "cells_ge_10": 0}
+                 for r in ("5", "10", "20", "40")}
+        ar.observe = osserva or (lambda raw, when: {"when": when, "point": 0.0, "stats": stats})
+        self.obs_ok = lambda raw, when: {"when": when, "point": 0.0, "stats": stats}
+        ar.RadarContext = type("C", (), {"__init__": lambda self, *a: None, "rain_nearby": lambda self, w: False,
+                                         "analysis": lambda self, w: None})
+        argv, sys.argv = sys.argv, ["alert_runner.py", modo]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as self.uscita, contextlib.redirect_stderr(io.StringIO()):
+                ar.main()
+            return None, righe
+        except Exception as e:
+            return e, righe
+        finally:
+            sys.argv = argv
+
+    def vuoto(self, s):
+        raise self.ar.ErroreRadar("elenco SRI vuoto")
+
+    def test_errore_breve_non_fallisce(self):
+        errore, righe = self.esegui(10, self.vuoto)
+        self.assertIsNone(errore)
+        self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
+        self.assertEqual(righe[0]["dettaglio"],
+                         "evento=prova; radar_tentativi_falliti=3 (elenco SRI vuoto); radar_assente_da=10 min; "
+                         "fulmini=non disponibili (prova); avviso_fulmini=0")
+        self.assertEqual((self.inviati, self.salvati), ([], []))
+        self.assertIn("::warning::Radar non leggibile (elenco SRI vuoto)", self.uscita.getvalue())
+
+    def test_errore_lungo_o_registro_illeggibile_fallisce(self):
+        for minuti in (31, 200, None):
+            errore, righe = self.esegui(minuti, self.vuoto)
+            self.assertIsInstance(errore, self.ar.ErroreRadar, minuti)
+            self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
+            self.assertIn("(elenco SRI vuoto)", righe[0]["dettaglio"])
+
+    def test_simulazione_fallisce_sempre(self):
+        errore, _ = self.esegui(10, self.vuoto, modo="--dry-run")
+        self.assertIsInstance(errore, self.ar.ErroreRadar)
+
+    def test_altri_errori_falliscono_subito(self):
+        def difetto(s):
+            raise TypeError("difetto")
+        errore, righe = self.esegui(10, difetto)
+        self.assertIsInstance(errore, TypeError)
+        self.assertEqual(righe[0]["esito"], "errore_radar")
+
+    def test_file_rotto_poi_buono(self):
+        volte = []
+
+        def osserva(raw, when):
+            if when == self.scansione:
+                volte.append(when)
+                if len(volte) == 1:
+                    raise self.ar.ErroreRadar("dimensione delle celle inattesa")
+            return self.obs_ok(raw, when)
+        errore, righe = self.esegui(10, osserva=osserva)
+        self.assertIsNone(errore)
+        self.assertEqual(len(volte), 2)
+        self.assertEqual({r["esito"] for r in righe}, {"ok"})
+        self.assertIn("radar_tentativi_falliti=1 (dimensione delle celle inattesa)", righe[-1]["dettaglio"])
+
+    def test_file_sempre_rotto(self):
+        def osserva(raw, when):
+            raise self.ar.RasterioError("https://segreto")
+        errore, righe = self.esegui(10, osserva=osserva)
+        self.assertIsNone(errore)
+        self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
+        self.assertIn("radar_tentativi_falliti=3 (RasterioError)", righe[0]["dettaglio"])
+        self.assertNotIn("segreto", righe[0]["dettaglio"])
+
+    def test_tutto_regolare_registro_invariato(self):
+        errore, righe = self.esegui(10)
+        self.assertIsNone(errore)
+        self.assertNotIn("radar_tentativi_falliti", righe[-1]["dettaglio"])
+
+    # --- fulmini con il radar non leggibile
+
+    def lampi(self):
+        from test_fulmini import att_sintetica
+        return att_sintetica([(3, 16, 0), (6, 21, 10)])
+
+    def rotto(self, raw, when):
+        raise self.ar.ErroreRadar("dimensione delle celle inattesa")
+
+    def test_fulmini_avviso_senza_radar(self):
+        # errore nell'elenco (stato non ancora letto) o nel file (stato già letto)
+        for guasto in ({"elenco": self.vuoto}, {"osserva": self.rotto}):
+            errore, righe = self.esegui(10, att=self.lampi(), **guasto)
+            self.assertIsNone(errore)
+            self.assertEqual(len(self.inviati), 1)
+            self.assertTrue(self.inviati[0].startswith(
+                "⚡ <b>ATTIVITÀ ELETTRICA ENTRO 30 KM</b>\nRadar Conversano · radar non disponibile"))
+            self.assertIn("2 lampi entro 30 km", self.inviati[0])
+            self.assertEqual(len(self.salvati), 1)
+            stato, sha = self.salvati[0]
+            self.assertTrue(stato["lightning_active"])
+            self.assertEqual((sha, stato["last_scan"], stato["active"]), ("sha", 0, False))
+            self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
+            self.assertIn("fulmini=2 entro 40 km, 2 entro 30 km in 20 min", righe[0]["dettaglio"])
+            self.assertTrue(righe[0]["dettaglio"].endswith("avviso_fulmini=1"))
+
+    def test_fulmini_nessun_doppione(self):
+        att = self.lampi()
+        gia = {"lightning_active": True, "lightning_last_inside": int(att.ultimo_entro(30) * 1000)}
+        errore, righe = self.esegui(10, self.vuoto, att=att, stato=gia)
+        self.assertIsNone(errore)
+        self.assertEqual(self.inviati, [])
+        self.assertIn("avviso_fulmini=0", righe[0]["dettaglio"])
+
+    def test_fulmini_invio_non_riuscito_si_ripete(self):
+        def invio(testo):
+            raise RuntimeError("Telegram")
+        errore, righe = self.esegui(10, self.vuoto, att=self.lampi(), invio=invio)
+        self.assertIsNone(errore)
+        self.assertEqual(self.salvati, [])     # stato invariato: nuovo tentativo al prossimo giro
+        self.assertIn("avviso_fulmini=errore RuntimeError", righe[0]["dettaglio"])
+
+    def test_fulmini_errore_dello_stato_fa_fallire(self):
+        def salva(*a):
+            raise self.ar.StateSaveError("HTTP 502, poi HTTP 503")
+        errore, righe = self.esegui(10, self.vuoto, att=self.lampi(), salva=salva)
+        self.assertIsNotNone(errore)
+        self.assertIn("avviso_fulmini=1; StateSaveError HTTP 502, poi HTTP 503", righe[0]["dettaglio"])
+
+        def leggi(token):
+            raise ValueError("Versione stato non riconosciuta")
+        errore, righe = self.esegui(10, self.vuoto, att=self.lampi(), leggi=leggi)
+        self.assertIsNotNone(errore)
+        self.assertEqual(self.inviati, [])
+        self.assertIn("avviso_fulmini=errore stato non letto ValueError", righe[0]["dettaglio"])
+
+    def test_fulmini_simulazione_non_invia(self):
+        self.esegui(10, self.vuoto, att=self.lampi(), modo="--dry-run")
+        self.assertEqual((self.inviati, self.salvati), ([], []))
+        self.assertIn("ATTIVITÀ ELETTRICA ENTRO 30 KM", self.uscita.getvalue())

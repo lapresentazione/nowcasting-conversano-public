@@ -329,11 +329,17 @@ def blocco_avviso(att):
 
 
 def testo_avviso(att, ora_scansione_ms, link):
-    """Avviso autonomo di attività elettrica (la mappa radar è quella di ora_scansione_ms)."""
+    """Avviso autonomo di attività elettrica (la mappa radar è quella di ora_scansione_ms).
+
+    ora_scansione_ms None (v5.6): radar non leggibile, avviso senza mappa.
+    """
     import messaggi as ms
-    t = datetime.fromtimestamp(ora_scansione_ms / 1000, ITALIA).strftime("%d/%m alle %H:%M")
-    return (ms.intestazione(ms.SIMBOLO["fulmini"], TITOLO_AVVISO,
-                            f"Radar Conversano · mappa radar della scansione {t}")
+    if ora_scansione_ms is None:
+        sotto = "Radar Conversano · radar non disponibile in questo momento, senza mappa"
+    else:
+        t = datetime.fromtimestamp(ora_scansione_ms / 1000, ITALIA).strftime("%d/%m alle %H:%M")
+        sotto = f"Radar Conversano · mappa radar della scansione {t}"
+    return (ms.intestazione(ms.SIMBOLO["fulmini"], TITOLO_AVVISO, sotto)
             + ms.SEP + blocco_avviso(att)
             + ms.SEP + f"ℹ️ {NOTA_SATELLITE} Avviso non ufficiale.\n"
             + ms.collegamento(link))

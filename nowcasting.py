@@ -1,5 +1,5 @@
 """Prototipo SRI per Conversano PGL320. Sperimentale, NON allerta ufficiale."""
-import argparse, json, os
+import argparse, json, os, re
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -16,20 +16,31 @@ API = "https://radar-api.protezionecivile.it"
 HEADERS = {"Origin": "https://radar.protezionecivile.it", "User-Agent": "NowcastingConversano/0.2"}
 ITALY = ZoneInfo("Europe/Rome")
 STEP = 300_000
+MAX_ETA_MIN = 25  # età massima ammessa dell'ultima scansione pubblicata
+
+class ErroreRadar(ValueError):
+    """Risposta del servizio radar non utilizzabile (v5.6).
+
+    Il testo finisce nel registro pubblico: solo descrizioni brevi, mai URL o credenziali.
+    """
+
+def _pulito(valore, massimo=60):
+    """Testo proveniente dall'esterno, ridotto a caratteri innocui per il registro."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(valore))[:massimo]
 
 def observe(raw, when):
     with MemoryFile(raw) as mem:
         with mem.open() as ds:
             if ds.count != 1 or ds.crs is None or ds.crs.is_geographic:
-                raise ValueError("Raster SRI non georeferenziato in coordinate metriche")
+                raise ErroreRadar("raster SRI non georeferenziato in coordinate metriche")
             tr = Transformer.from_crs("EPSG:4326", ds.crs, always_xy=True)
             x,y = tr.transform(LON,LAT)
             row,col = ds.index(x,y)
             if not (0<=row<ds.height and 0<=col<ds.width):
-                raise ValueError("PGL320 fuori dalla griglia")
+                raise ErroreRadar("PGL320 fuori dalla griglia del raster")
             px,py = abs(ds.transform.a),abs(ds.transform.e)
             if not (100<=px<=2000 and 100<=py<=2000):
-                raise ValueError("Dimensione celle inattesa")
+                raise ErroreRadar("dimensione delle celle inattesa")
             w = Window(max(0,col-45),max(0,row-45),0,0)
             w = Window(w.col_off,w.row_off,min(ds.width-w.col_off,91),min(ds.height-w.row_off,91))
             arr=ds.read(1,window=w)
@@ -71,11 +82,19 @@ def new_session():
 def last_product_time(s):
     """Ora (ms UTC) dell'ultima scansione SRI pubblicata, con controllo di freschezza."""
     r=s.get(API+"/findLastProductByType",params={"type":"SRI"},timeout=20);r.raise_for_status()
-    items=r.json().get("lastProducts") or []
-    if not items or items[0].get("productType")!="SRI": raise ValueError("SRI non disponibile")
-    t=int(items[0]["time"])
+    dati=r.json()
+    items=(dati.get("lastProducts") or []) if isinstance(dati,dict) else None
+    if not isinstance(items,list): raise ErroreRadar("elenco SRI in formato inatteso")
+    if not items: raise ErroreRadar("elenco SRI vuoto")
+    primo=items[0] if isinstance(items[0],dict) else {}
+    if primo.get("productType")!="SRI":
+        raise ErroreRadar(f"elenco con un altro prodotto ({_pulito(primo.get('productType'),20)})")
+    try: t=int(primo["time"])
+    except (KeyError,TypeError,ValueError): raise ErroreRadar("elenco SRI senza ora della scansione") from None
     now=int(datetime.now(timezone.utc).timestamp()*1000)
-    if not (-120_000 <= now-t <= 25*60_000):raise ValueError("Scansione obsoleta o futura")
+    eta=(now-t)/60_000
+    if eta>MAX_ETA_MIN: raise ErroreRadar(f"ultima scansione in elenco vecchia di {eta:.0f} min (limite {MAX_ETA_MIN})")
+    if eta<-2: raise ErroreRadar(f"ultima scansione in elenco nel futuro di {-eta:.0f} min")
     return t
 
 def download_scan(s, ts):
@@ -86,12 +105,14 @@ def download_raw(s, ts):
     """Scarica il file GeoTIFF grezzo della scansione SRI dell'ora ts (ms UTC)."""
     from urllib.parse import urlsplit
     r=s.post(API+"/downloadProduct",json={"productType":"SRI","productDate":ts},timeout=20)
-    r.raise_for_status();url=r.json().get("url","")
-    u=urlsplit(url)
+    r.raise_for_status();dati=r.json()
+    url=(dati.get("url") or "") if isinstance(dati,dict) else ""
+    if not url: raise ErroreRadar("indirizzo del file radar assente")
+    u=urlsplit(str(url))
     if u.scheme!="https" or not (u.hostname or "").endswith(".s3.eu-south-1.amazonaws.com"):
-        raise ValueError("Host di download non autorizzato")
+        raise ErroreRadar(f"indirizzo del file radar non autorizzato ({_pulito(u.hostname)})")
     rr=s.get(url,timeout=45);rr.raise_for_status()
-    if not (1024<=len(rr.content)<=50_000_000):raise ValueError("Dimensione raster inattesa")
+    if not (1024<=len(rr.content)<=50_000_000):raise ErroreRadar(f"file radar di dimensione inattesa ({len(rr.content)} byte)")
     return rr.content
 
 def get_scans():
