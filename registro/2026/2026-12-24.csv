@@ -114,3 +114,4 @@ run_utc,run_id,esito,dettaglio,ruolo_scansione,scan_utc,scan_ora_italiana,ritard
 2026-12-24T09:05:41Z,51551728230,ok,evento=workflow_dispatch; nuove=4,intermedia,2026-12-24T08:45:00Z,24/12/2026 09:45,20.7,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
 2026-12-24T09:05:41Z,51551728230,ok,evento=workflow_dispatch; nuove=4,intermedia,2026-12-24T08:50:00Z,24/12/2026 09:50,15.7,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
 2026-12-24T09:05:41Z,51551728230,ok,"evento=workflow_dispatch; nuove=4; moto=moto non stimabile; fulmini=0 entro 40 km, 0 entro 30 km in 20 min, dati fino 10:00, entro 75 km 0; avviso_fulmini=0",ultima,2026-12-24T08:55:00Z,24/12/2026 09:55,10.7,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T09:16:00Z,51553447039,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
