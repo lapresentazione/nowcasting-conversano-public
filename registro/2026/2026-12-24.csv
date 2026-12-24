@@ -185,3 +185,4 @@ run_utc,run_id,esito,dettaglio,ruolo_scansione,scan_utc,scan_ora_italiana,ritard
 2026-12-24T14:15:48Z,51602536912,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
 2026-12-24T14:25:42Z,51604248352,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
 2026-12-24T14:35:49Z,51605931764,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
+2026-12-24T14:45:49Z,51607584607,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
