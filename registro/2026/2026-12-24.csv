@@ -186,3 +186,13 @@ run_utc,run_id,esito,dettaglio,ruolo_scansione,scan_utc,scan_ora_italiana,ritard
 2026-12-24T14:25:42Z,51604248352,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
 2026-12-24T14:35:49Z,51605931764,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
 2026-12-24T14:45:49Z,51607584607,errore_radar,evento=workflow_dispatch; ValueError,,,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:00:00Z,24/12/2026 15:00,55.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:05:00Z,24/12/2026 15:05,50.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:10:00Z,24/12/2026 15:10,45.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:15:00Z,24/12/2026 15:15,40.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:20:00Z,24/12/2026 15:20,35.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:25:00Z,24/12/2026 15:25,30.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:30:00Z,24/12/2026 15:30,25.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:35:00Z,24/12/2026 15:35,20.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,evento=workflow_dispatch; nuove=10,intermedia,2026-12-24T14:40:00Z,24/12/2026 15:40,15.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
+2026-12-24T14:55:48Z,51609247136,ok,"evento=workflow_dispatch; nuove=10; moto=moto non stimabile; fulmini=0 entro 40 km, 0 entro 30 km in 20 min, dati fino 15:50, entro 75 km 0; avviso_fulmini=0",ultima,2026-12-24T14:45:00Z,24/12/2026 15:45,10.8,0,sotto soglia,0.0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,1.0,0.0,0,0,0,0,0,0,0
