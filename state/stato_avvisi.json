@@ -5,9 +5,9 @@
   "quiet": 0,
   "last_scan": 1798206300000,
   "last_alert_scan": 1798203300000,
-  "approach_scan": 1798029300000,
+  "approach_scan": 1798222500000,
   "lightning_active": false,
   "lightning_last_inside": 1798035382067,
   "lightning_alert": 1798032003000,
-  "approach_eta_min": 34.6
+  "approach_eta_min": 14.0
 }
