@@ -1,11 +1,12 @@
 """Prototipo SRI per Conversano PGL320. Sperimentale, NON allerta ufficiale."""
-import argparse, json, os, re
+import argparse, json, os, re, time
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import rasterio
+import rasterio.errors
 from rasterio.io import MemoryFile
 from rasterio.windows import Window
 from pyproj import Transformer
@@ -17,12 +18,18 @@ HEADERS = {"Origin": "https://radar.protezionecivile.it", "User-Agent": "Nowcast
 ITALY = ZoneInfo("Europe/Rome")
 STEP = 300_000
 MAX_ETA_MIN = 25  # età massima ammessa dell'ultima scansione pubblicata
+# v5.7: scaricamento diretto delle scansioni attese quando l'elenco è vecchio.
+DIRECT_MIN_ETA_MIN = 8   # prima la scansione di norma non è ancora pubblicata
+DIRECT_BUDGET_S = 60     # tempo massimo complessivo
 
 class ErroreRadar(ValueError):
     """Risposta del servizio radar non utilizzabile (v5.6).
 
     Il testo finisce nel registro pubblico: solo descrizioni brevi, mai URL o credenziali.
     """
+
+class ErroreElencoVecchio(ErroreRadar):
+    """L'elenco risponde, ma la scansione che indica come ultima è troppo vecchia (v5.7)."""
 
 def _pulito(valore, massimo=60):
     """Testo proveniente dall'esterno, ridotto a caratteri innocui per il registro."""
@@ -93,7 +100,7 @@ def last_product_time(s):
     except (KeyError,TypeError,ValueError): raise ErroreRadar("elenco SRI senza ora della scansione") from None
     now=int(datetime.now(timezone.utc).timestamp()*1000)
     eta=(now-t)/60_000
-    if eta>MAX_ETA_MIN: raise ErroreRadar(f"ultima scansione in elenco vecchia di {eta:.0f} min (limite {MAX_ETA_MIN})")
+    if eta>MAX_ETA_MIN: raise ErroreElencoVecchio(f"ultima scansione in elenco vecchia di {eta:.0f} min (limite {MAX_ETA_MIN})")
     if eta<-2: raise ErroreRadar(f"ultima scansione in elenco nel futuro di {-eta:.0f} min")
     return t
 
@@ -101,19 +108,64 @@ def download_scan(s, ts):
     """Scarica e analizza la scansione SRI dell'ora ts (ms UTC)."""
     return observe(download_raw(s, ts), ts)
 
-def download_raw(s, ts):
-    """Scarica il file GeoTIFF grezzo della scansione SRI dell'ora ts (ms UTC)."""
+def file_name(ts):
+    """Nome del file SRI dell'ora ts, in UTC (es. SRI/28-12-2026-10-10.tif)."""
+    return datetime.fromtimestamp(ts/1000,timezone.utc).strftime("SRI/%d-%m-%Y-%H-%M.tif")
+
+def download_raw(s, ts, verifica_nome=False, scadenza=None):
+    """Scarica il file GeoTIFF grezzo della scansione SRI dell'ora ts (ms UTC).
+
+    verifica_nome: il nome del file ricevuto deve corrispondere all'ora chiesta (v5.7).
+    scadenza: istante time.monotonic() oltre il quale rinunciare (v5.7).
+    """
     from urllib.parse import urlsplit
-    r=s.post(API+"/downloadProduct",json={"productType":"SRI","productDate":ts},timeout=20)
+    def attesa(massimo):
+        if scadenza is None: return massimo
+        resta=scadenza-time.monotonic()
+        if resta<1: raise ErroreRadar("tempo massimo raggiunto")
+        return min(massimo,resta)
+    r=s.post(API+"/downloadProduct",json={"productType":"SRI","productDate":ts},timeout=attesa(20))
     r.raise_for_status();dati=r.json()
     url=(dati.get("url") or "") if isinstance(dati,dict) else ""
     if not url: raise ErroreRadar("indirizzo del file radar assente")
     u=urlsplit(str(url))
     if u.scheme!="https" or not (u.hostname or "").endswith(".s3.eu-south-1.amazonaws.com"):
         raise ErroreRadar(f"indirizzo del file radar non autorizzato ({_pulito(u.hostname)})")
-    rr=s.get(url,timeout=45);rr.raise_for_status()
+    if verifica_nome and u.path.lstrip("/")!=file_name(ts):
+        raise ErroreRadar(f"file di un'altra ora ({_pulito(u.path.lstrip('/'),40)})")
+    rr=s.get(url,timeout=attesa(45));rr.raise_for_status()
     if not (1024<=len(rr.content)<=50_000_000):raise ErroreRadar(f"file radar di dimensione inattesa ({len(rr.content)} byte)")
     return rr.content
+
+def expected_times(now_ms):
+    """Ore (ms UTC) delle scansioni che dovrebbero già esistere, dalla più recente (v5.7)."""
+    t=int(now_ms)//STEP*STEP
+    times=[]
+    while (now_ms-t)/60_000<=MAX_ETA_MIN:
+        if (now_ms-t)/60_000>=DIRECT_MIN_ETA_MIN: times.append(t)
+        t-=STEP
+    return times
+
+def download_expected(s, now_ms=None):
+    """Senza passare dall'elenco, scarica la più recente delle scansioni attese (v5.7).
+
+    Restituisce (ora, file grezzo) oppure solleva ErroreRadar con il motivo di ogni prova.
+    """
+    now_ms=time.time()*1000 if now_ms is None else now_ms
+    scadenza=time.monotonic()+DIRECT_BUDGET_S
+    motivi=[]
+    for ts in expected_times(now_ms):
+        try:
+            raw=download_raw(s,ts,verifica_nome=True,scadenza=scadenza)
+            observe(raw,ts)  # deve essere un raster utilizzabile
+            return ts,raw
+        except (ErroreRadar,requests.RequestException,rasterio.errors.RasterioError) as error:
+            codice=getattr(getattr(error,"response",None),"status_code",None)
+            motivo=str(error) if isinstance(error,ErroreRadar) else (
+                f"HTTP {codice}" if codice else type(error).__name__)
+            motivi.append(f"{datetime.fromtimestamp(ts/1000,ITALY):%H:%M} {motivo}")
+        if time.monotonic()>=scadenza-1: break
+    raise ErroreRadar(", ".join(motivi) or "nessuna scansione attesa")
 
 def get_scans():
     s=new_session()

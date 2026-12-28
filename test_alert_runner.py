@@ -710,7 +710,7 @@ class ErroriRadarTest(unittest.TestCase):
         self.orig = {n: getattr(ar, n) for n in (
             "new_session", "last_product_time", "download_raw", "observe", "read_log_text", "append_log",
             "load_state", "persist_state", "start_lightning", "send_telegram_html", "RADAR_RETRY_WAIT_S", "RadarContext",
-            "RADAR_RETRY_BUDGET_S")}
+            "RADAR_RETRY_BUDGET_S", "download_expected")}
         ar.RADAR_RETRY_WAIT_S = 0
 
     def tearDown(self):
@@ -837,7 +837,7 @@ class ErroriRadarTest(unittest.TestCase):
         ar.read_log_text = registro
         self.scansione = int(adesso.timestamp() * 1000) // STEP * STEP - STEP
         ar.last_product_time = elenco or (lambda s: self.scansione)
-        ar.download_raw = lambda s, when: b""
+        ar.download_raw = lambda s, when, **k: b""
         stats = {r: {"coverage": 1.0, "max_mm_h": 0.0, "cells_ge_1": 0, "cells_ge_5": 0, "cells_ge_10": 0}
                  for r in ("5", "10", "20", "40")}
         ar.observe = osserva or (lambda raw, when: {"when": when, "point": 0.0, "stats": stats})
@@ -913,6 +913,128 @@ class ErroriRadarTest(unittest.TestCase):
         errore, righe = self.esegui(10)
         self.assertIsNone(errore)
         self.assertNotIn("radar_tentativi_falliti", righe[-1]["dettaglio"])
+
+    # --- v5.7: elenco vecchio, scaricamento diretto
+
+    def vecchio(self, s):
+        self.elenchi = getattr(self, "elenchi", 0) + 1
+        raise self.ar.ErroreElencoVecchio("ultima scansione in elenco vecchia di 18906 min (limite 25)")
+
+    def test_elenco_vecchio_recuperato(self):
+        self.ar.download_expected = lambda s: (self.scansione, b"raster")
+        errore, righe = self.esegui(10, self.vecchio)
+        self.assertIsNone(errore)
+        self.assertEqual({r["esito"] for r in righe}, {"ok"})
+        self.assertEqual(self.elenchi, 1)       # nessuna attesa e nessun nuovo tentativo
+        ora = datetime.fromtimestamp(self.scansione / 1000, self.ar.ITALY).strftime("%H:%M")
+        self.assertIn(f"radar_diretto={ora} (ultima scansione in elenco vecchia di 18906 min (limite 25))",
+                      righe[-1]["dettaglio"])
+        self.assertNotIn("radar_tentativi_falliti", righe[-1]["dettaglio"])
+
+    def test_elenco_vecchio_non_recuperato(self):
+        volte = []
+
+        def diretto(s):
+            volte.append(s)
+            raise self.ar.ErroreRadar("12:35 HTTP 503, 12:30 HTTP 503")
+        self.ar.download_expected = diretto
+        errore, righe = self.esegui(10, self.vecchio)
+        self.assertIsNone(errore)
+        self.assertEqual((len(volte), self.elenchi), (1, 3))   # diretto una volta, elenco come nella 5.6
+        self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
+        self.assertIn("scaricamento diretto non riuscito: 12:35 HTTP 503, 12:30 HTTP 503", righe[0]["dettaglio"])
+        self.assertIn("radar_tentativi_falliti=3", righe[0]["dettaglio"])
+        self.assertNotIn("radar_diretto=", righe[0]["dettaglio"])
+        errore, _ = self.esegui(40, self.vecchio)
+        self.assertIsInstance(errore, self.ar.ErroreElencoVecchio)   # oltre 30 minuti: fallita
+
+    def test_altri_errori_senza_scaricamento_diretto(self):
+        def diretto(s):
+            raise AssertionError("non deve essere chiamato")
+        self.ar.download_expected = diretto
+        errore, righe = self.esegui(10, self.vuoto)
+        self.assertIsNone(errore)
+        self.assertNotIn("diretto", righe[0]["dettaglio"])
+
+    def test_file_diretto_usato_una_volta_e_nome_controllato(self):
+        chieste, r = [], self.ar.RadarRetry()
+        self.ar.new_session = lambda: "s"
+        t = 40 * STEP
+        r.direct_raws[t] = b"diretto"
+
+        def scarica(s, when, verifica_nome=False):
+            chieste.append((when, verifica_nome))
+            return b"altro"
+        self.ar.download_raw, volte = scarica, []
+
+        def osserva(raw, when):
+            if when == t and not volte:
+                volte.append(raw)
+                raise self.ar.ErroreRadar("rotto")
+            return {"when": when, "raw": raw}
+        self.ar.observe = osserva
+        obs, raws, mancanti = self.ar.fetch_observations("s", [t], r)
+        self.assertEqual((volte, raws[t], mancanti), ([b"diretto"], b"altro", []))
+        self.assertEqual(chieste, [(t - STEP, True), (t, True)])
+
+    def test_scansioni_attese(self):
+        from nowcasting import expected_times
+        minuti = lambda ora: [(ora - t) / 60_000 for t in expected_times(ora)]
+        base = 1_000_000 * STEP
+        self.assertEqual(minuti(base), [10, 15, 20, 25])
+        self.assertEqual(minuti(base + 3 * 60_000), [8, 13, 18, 23])
+        self.assertEqual(minuti(base + 4 * 60_000), [9, 14, 19, 24])
+
+    def scarica_attese(self, risposte, ora, osserva=None):
+        """download_expected con risposte per ora: codice HTTP o nome del file ricevuto."""
+        import requests
+        import nowcasting as n
+        prova = self
+
+        class S:
+            def post(self, url, json=None, timeout=None):
+                prova.assertLessEqual(timeout, 20)
+                esito = risposte.get(json["productDate"], 500)
+                r = requests.Response()
+                r.status_code = esito if isinstance(esito, int) else 200
+                r._content = b"" if isinstance(esito, int) else __import__("json").dumps(
+                    {"url": f"https://s3-prod-dpc-radar.s3.eu-south-1.amazonaws.com/{esito}?X-Amz-Signature=segreto"}).encode()
+                return r
+
+            def get(self, url, timeout=None):
+                return prova.Resp(content=b"x" * 2000)
+        orig = n.observe
+        n.observe = osserva or (lambda raw, when: {})
+        try:
+            return n.download_expected(S(), ora)
+        finally:
+            n.observe = orig
+
+    def test_scaricamento_diretto(self):
+        from nowcasting import ErroreRadar, file_name
+        ora = int(datetime(2026, 12, 28, 10, 21, tzinfo=timezone.utc).timestamp() * 1000)
+        t = ora // STEP * STEP - 2 * STEP
+        self.assertEqual(file_name(t), "SRI/28-12-2026-10-10.tif")   # formato visto nelle risposte reali
+        buono = lambda k: file_name(t - k * STEP)
+        self.assertEqual(self.scarica_attese({t: buono(0)}, ora)[0], t)
+        self.assertEqual(self.scarica_attese({t: 503, t - STEP: buono(1)}, ora)[0], t - STEP)
+        # file di un'altra ora: rifiutato, si passa alla scansione precedente
+        self.assertEqual(self.scarica_attese({t: buono(200), t - STEP: buono(1)}, ora)[0], t - STEP)
+        with self.assertRaises(ErroreRadar) as c:
+            self.scarica_attese({t: 503, t - STEP: buono(3), t - 2 * STEP: 403}, ora)
+        self.assertEqual(str(c.exception), "11:10 HTTP 503, 11:05 file di un'altra ora (SRI_28-12-2026-09-55.tif), "
+                                           "11:00 HTTP 403")
+        self.assertNotIn("segreto", str(c.exception))
+
+    def test_scaricamento_diretto_tempo_massimo(self):
+        import nowcasting as n
+        orig, n.DIRECT_BUDGET_S = n.DIRECT_BUDGET_S, 0
+        try:
+            with self.assertRaises(n.ErroreRadar) as c:
+                self.scarica_attese({}, 1_000_000 * STEP)
+        finally:
+            n.DIRECT_BUDGET_S = orig
+        self.assertIn("tempo massimo raggiunto", str(c.exception))
 
     # --- fulmini con il radar non leggibile
 

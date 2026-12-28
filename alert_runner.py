@@ -97,6 +97,15 @@ su richiesta di Michele):
   riga "errore_radar" del registro riporta il riepilogo dei lampi. Se in quel giro lo stato
   non si legge o non si salva, l'esecuzione è segnata come fallita;
 - soglie e regole degli avvisi non cambiano.
+
+Versione 5.7 (28/12/2026, dalla verifica settimanale del 28/12, su richiesta di Michele):
+- se l'elenco è vecchio (oltre 25 minuti: copie ferme dell'elenco, 24-28/12), il programma
+  chiede direttamente i file delle scansioni attese, dalla più recente (età 8-25 minuti),
+  una sola volta per esecuzione e per 60 secondi al massimo; il nome del file ricevuto deve
+  corrispondere all'ora chiesta;
+- registro: "radar_diretto=HH:MM (motivo)" se riesce, con esito normale; altrimenti
+  "scaricamento diretto non riuscito: ..." nel motivo e comportamento della 5.6;
+- per gli altri errori dell'elenco non cambia nulla. Soglie e regole degli avvisi invariate.
 """
 import argparse
 import base64
@@ -113,7 +122,8 @@ import requests
 from rasterio.errors import RasterioError
 import fulmini as fl
 from nowcasting import (new_session, last_product_time, download_raw, observe,
-                        evaluate, message, ErroreRadar, ITALY, STEP)
+                        evaluate, message, ErroreRadar, ErroreElencoVecchio,
+                        download_expected, ITALY, STEP)
 
 FILE_PATH = "state/stato_avvisi.json"
 LOG_DIR = "registro"
@@ -779,6 +789,29 @@ class RadarRetry:
     def __init__(self, wait_s=None):
         self.wait_s = RADAR_RETRY_WAIT_S if wait_s is None else wait_s
         self.start, self.failures, self.reasons = time.monotonic(), 0, []
+        self.direct_tried, self.direct_note = False, ""  # v5.7
+        self.direct_raws = {}  # scansione già scaricata direttamente: ora -> file grezzo
+
+    def latest(self, session):
+        """Ora dell'ultima scansione; se l'elenco è vecchio prova lo scaricamento diretto (v5.7)."""
+        try:
+            return last_product_time(session)
+        except ErroreElencoVecchio as error:
+            if self.direct_tried:
+                raise
+            self.direct_tried = True
+            try:
+                when, raw = download_expected(new_session())
+            except RADAR_ERRORS as failure:
+                raise ErroreElencoVecchio(
+                    f"{error} | scaricamento diretto non riuscito: "
+                    + (str(failure) if isinstance(failure, ErroreRadar) else describe_error(failure))
+                ) from None
+            ora = datetime.fromtimestamp(when / 1000, ITALY).strftime("%H:%M")
+            self.direct_raws[when] = raw
+            self.direct_note = f"radar_diretto={ora} ({error})"
+            print(f"Elenco radar vecchio: scansione delle {ora} scaricata direttamente")
+            return when
 
     def run(self, func, session):
         """func(sessione), fino a RADAR_ATTEMPTS volte; poi l'ultimo errore si propaga."""
@@ -799,9 +832,9 @@ class RadarRetry:
 
     def note(self):
         """Testo per il registro; vuoto se tutto è riuscito al primo tentativo."""
-        if not self.failures:
-            return ""
-        return f"radar_tentativi_falliti={self.failures} ({' | '.join(self.reasons)})"
+        failed = (f"radar_tentativi_falliti={self.failures} ({' | '.join(self.reasons)})"
+                  if self.failures else "")
+        return "; ".join(x for x in (self.direct_note, failed) if x)
 
 
 RADAR_READ_OUTCOMES = PROCESSED_OUTCOMES + ("nessuna_novita",)
@@ -841,8 +874,13 @@ def fetch_observations(session, new_times, retry=None):
     riuscito vale None (coppia insufficiente), tranne per la scansione più
     recente: in quel caso si riprova (retry, v5.6) e poi l'errore si propaga.
     """
+    direct = retry.direct_raws if retry is not None else {}
+    by_name = bool(direct)  # v5.7: elenco vecchio, si controlla l'ora di ogni file
+
     def fetch(s, when):
-        raw = download_raw(s, when)
+        raw = direct.pop(when, None)  # già scaricata: usata una volta sola
+        if raw is None:
+            raw = download_raw(s, when, verifica_nome=True) if by_name else download_raw(s, when)
         return raw, observe(raw, when)
 
     obs, raws, missing = {}, {}, []
@@ -934,7 +972,7 @@ def main():
     state, sha = None, None
     try:
         session = new_session()
-        latest = retry.run(last_product_time, session)
+        latest = retry.run(retry.latest, session)
 
         stage = "stato"
         github_token = os.environ.get("GITHUB_TOKEN", "").strip()
