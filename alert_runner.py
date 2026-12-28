@@ -106,6 +106,15 @@ Versione 5.7 (28/12/2026, dalla verifica settimanale del 28/12, su richiesta di 
 - registro: "radar_diretto=HH:MM (motivo)" se riesce, con esito normale; altrimenti
   "scaricamento diretto non riuscito: ..." nel motivo e comportamento della 5.6;
 - per gli altri errori dell'elenco non cambia nulla. Soglie e regole degli avvisi invariate.
+
+Versione 5.8 (28/12/2026, dopo il guasto del servizio radar di quel giorno, su richiesta di
+Michele: un'email di GitHub a ogni giro):
+- un guasto del servizio radar non fa più fallire l'esecuzione, qualunque sia la durata;
+- se l'ultima lettura riuscita è di oltre RADAR_TOLERANCE_MIN (30) minuti prima, parte UN
+  messaggio Telegram ("radar non disponibile"); un altro quando il radar torna leggibile;
+- stato: nuovo campo facoltativo "radar_outage" (ora del messaggio di guasto, 0 = nessuno);
+- registro: "avviso_guasto=1" e "avviso_ripristino=1" (o "=errore ..."), solo quando servono;
+- registro o stato illeggibili, Telegram, difetti del programma: l'esecuzione fallisce ancora.
 """
 import argparse
 import base64
@@ -149,7 +158,7 @@ RADAR_ERRORS = (ErroreRadar, requests.RequestException, RasterioError)
 RADAR_ATTEMPTS = 3
 RADAR_RETRY_WAIT_S = 20
 RADAR_RETRY_BUDGET_S = 120
-RADAR_TOLERANCE_MIN = 30  # oltre: esecuzione segnata come fallita
+RADAR_TOLERANCE_MIN = 30  # oltre: un messaggio Telegram (v5.8; prima, esecuzione fallita)
 RADAR_LINK = "https://mappe.protezionecivile.gov.it/it/mappe-rischi/piattaforma-radar/"
 INSUFFICIENT = ("scansioni non consecutive", "copertura o cella locale insufficiente",
                 "scansione mancante")
@@ -855,13 +864,19 @@ def last_radar_read(text):
 
 
 def minutes_without_radar(token, run_dt):
-    """Minuti dall'ultima lettura riuscita (registro di oggi o di ieri); None se ignoti."""
+    """Minuti dall'ultima lettura riuscita (registro di oggi o di ieri); None se illeggibile.
+
+    v5.8: senza letture in entrambi i giorni restituisce il minimo certo, cioè il tempo
+    dalle 00:00 UTC di ieri.
+    """
     from datetime import timedelta
     try:
         for day in (run_dt, run_dt - timedelta(days=1)):
             last = last_radar_read(read_log_text(token, log_path(day)))
             if last:
                 return (run_dt - last).total_seconds() / 60
+        ieri = (run_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return (run_dt - ieri).total_seconds() / 60
     except Exception as error:
         print(f"Registro non letto: {type(error).__name__}", file=sys.stderr)
     return None
@@ -914,11 +929,52 @@ def lightning_changed(old, new):
     return any(old.get(k, v) != new.get(k, v) for k, v in fl.STATO_INIZIALE.items())
 
 
-def lightning_without_radar(att, state, sha, token, dry_run):
+def outage_message(absent, run_dt, lampi_attivi):
+    """Messaggio unico di guasto del servizio radar (v5.8)."""
+    from datetime import timedelta
+    import messaggi as ms
+    ultima = (run_dt - timedelta(minutes=absent)).astimezone(ITALY)
+    return (ms.intestazione("⚠️", "RADAR NON DISPONIBILE",
+                            f"Radar Conversano · ultima lettura {ultima:%d/%m alle %H:%M}")
+            + ms.SEP
+            + "🌧️ Avvisi di pioggia sospesi\n"
+            + ("⚡ Avvisi di fulmini dal satellite attivi" if lampi_attivi
+               else "⚡ Anche i dati dei fulmini non sono disponibili in questo momento")
+            + ms.SEP
+            + "ℹ️ I dati radar della Protezione Civile non sono leggibili. Il sistema riprova da solo "
+            "ogni 10 minuti circa: riceverai un altro messaggio quando tornano.\n"
+            + ms.collegamento(RADAR_LINK))
+
+
+def radar_restored(state, run_dt, dry_run):
+    """Dopo un guasto segnalato avvisa che il radar è tornato (v5.8).
+
+    Restituisce (stato aggiornato, nota per il registro). Se l'invio non riesce lo stato
+    resta com'è e si riprova al prossimo giro.
+    """
+    if not int(state.get("radar_outage", 0)):
+        return state, ""
+    import messaggi as ms
+    text = (ms.intestazione("✅", "RADAR DI NUOVO DISPONIBILE",
+                            f"Radar Conversano · {run_dt.astimezone(ITALY):%d/%m alle %H:%M}")
+            + ms.SEP + "🌧️ Avvisi di pioggia di nuovo attivi")
+    if dry_run:
+        print("SOLO SIMULAZIONE, avviso non inviato:\n" + text)
+    else:
+        try:
+            send_telegram_html(text)
+        except Exception as error:
+            return state, f"avviso_ripristino=errore {type(error).__name__}"
+    return dict(state, radar_outage=0), "avviso_ripristino=1"
+
+
+def lightning_without_radar(att, state, sha, token, dry_run, absent=None, run_dt=None):
     """Avviso di attività elettrica in un giro con il radar non leggibile (v5.6).
 
     state None: lo stato non era ancora stato letto. Restituisce (nota per il registro,
     errore dello stato o None): un errore dello stato fa fallire l'esecuzione.
+    v5.8: se il radar manca da oltre RADAR_TOLERANCE_MIN (absent) invia anche, una sola
+    volta per guasto, il messaggio di radar non disponibile.
     """
     note = att.registro()
     if state is None:
@@ -930,6 +986,7 @@ def lightning_without_radar(att, state, sha, token, dry_run):
         else:
             state = deepcopy(DEFAULT)
     f_state, f_alert = fl.valuta_avviso(state, att)
+    sent = True
     if f_alert:
         text = fl.testo_avviso(att, None, RADAR_LINK)
         if dry_run:
@@ -938,10 +995,21 @@ def lightning_without_radar(att, state, sha, token, dry_run):
             try:
                 send_telegram_html(text)
             except Exception as error:  # stato non aggiornato: si riprova al prossimo giro
-                return f"{note}; avviso_fulmini=errore {type(error).__name__}", None
-    note += f"; avviso_fulmini={int(f_alert)}"
-    new_state = dict(state, **f_state)
-    if not dry_run and lightning_changed(state, new_state):
+                sent = False
+                note += f"; avviso_fulmini=errore {type(error).__name__}"
+    if sent:
+        note += f"; avviso_fulmini={int(f_alert)}"
+    new_state = dict(state, **f_state) if sent else dict(state)
+    if (absent is not None and absent > RADAR_TOLERANCE_MIN and not dry_run
+            and not int(state.get("radar_outage", 0))):
+        try:
+            send_telegram_html(outage_message(absent, run_dt, att.disponibile))
+            new_state["radar_outage"] = int(run_dt.timestamp() * 1000)
+            note += "; avviso_guasto=1"
+        except Exception as error:
+            note += f"; avviso_guasto=errore {type(error).__name__}"
+    if not dry_run and (lightning_changed(state, new_state)
+                        or new_state.get("radar_outage", 0) != state.get("radar_outage", 0)):
         try:
             nota = persist_state(token, new_state, sha)
         except Exception as error:
@@ -1030,9 +1098,10 @@ def main():
                     f_state = {k: state.get(k, v) for k, v in fl.STATO_INIZIALE.items()}
             else:
                 note += "; avviso_fulmini=0"
-            row["dettaglio"] = f"{row['dettaglio']}; {note}"
-            new_state = dict(state, **f_state)
-            if not args.dry_run and lightning_changed(state, new_state):
+            restored, back = radar_restored(state, run_dt, args.dry_run)
+            row["dettaglio"] = "; ".join(x for x in (row["dettaglio"], note, back) if x)
+            new_state = dict(restored, **f_state)
+            if not args.dry_run and (lightning_changed(state, new_state) or restored is not state):
                 stage = "salvataggio_stato"
                 nota = persist_state(github_token, new_state, sha)
                 if nota:
@@ -1120,7 +1189,10 @@ def main():
             before = dict(next_state)
             next_state = dict(next_state, **f_state)
             should_save = should_save or lightning_changed(before, next_state)
-        motion_note = "; ".join(x for x in (motion_note, lightning_note) if x)
+        restored, back = radar_restored(next_state, run_dt, args.dry_run)
+        should_save = should_save or restored is not next_state
+        next_state = restored
+        motion_note = "; ".join(x for x in (motion_note, lightning_note, back) if x)
         if rows and rows[-1].get("ruolo_scansione") == "ultima" and motion_note:
             rows[-1]["dettaglio"] = f"{rows[-1].get('dettaglio', '')}; {motion_note}"
 
@@ -1147,7 +1219,8 @@ def main():
     except Exception as error:
         if stage == "radar" and isinstance(error, RADAR_ERRORS):
             # v5.6: guasto del servizio radar. Le scansioni saltate si recuperano alla
-            # prossima lettura; si segna il fallimento solo se il radar manca da molto.
+            # prossima lettura. v5.8: nessun fallimento (e nessuna email di GitHub) per un
+            # guasto del servizio; se dura oltre 30 minuti parte un solo messaggio Telegram.
             # I lampi arrivano dal satellite: il loro avviso si valuta lo stesso.
             token = os.environ.get("GITHUB_TOKEN", "").strip()
             base["dettaglio"] += f"; {retry.note() or describe_error(error)}"
@@ -1157,10 +1230,10 @@ def main():
             state_error = None
             if token or args.dry_run:
                 note, state_error = lightning_without_radar(
-                    scaricamento.risultato(run_dt), state, sha, token, args.dry_run)
+                    scaricamento.risultato(run_dt), state, sha, token, args.dry_run,
+                    absent, run_dt)
                 base["dettaglio"] += f"; {note}"
-            tolerated = (absent is not None and absent <= RADAR_TOLERANCE_MIN
-                         and state_error is None)
+            tolerated = absent is not None and state_error is None
             write_log(args, [dict(base, esito="errore_radar")], run_dt)
             if not tolerated:
                 raise

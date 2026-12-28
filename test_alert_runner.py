@@ -677,7 +677,7 @@ class ImpaginazioneTest(unittest.TestCase):
 
 
 class ErroriRadarTest(unittest.TestCase):
-    """v5.6 (24/12/2026): tentativi, motivo nel registro, fallimento solo oltre 30 minuti."""
+    """v5.6 (24/12/2026): tentativi, motivo nel registro; v5.8: guasti lunghi."""
 
     class Resp:
         status_code = 200
@@ -867,12 +867,70 @@ class ErroriRadarTest(unittest.TestCase):
         self.assertEqual((self.inviati, self.salvati), ([], []))
         self.assertIn("::warning::Radar non leggibile (elenco SRI vuoto)", self.uscita.getvalue())
 
-    def test_errore_lungo_o_registro_illeggibile_fallisce(self):
-        for minuti in (31, 200, None):
+    def test_registro_illeggibile_fallisce(self):
+        errore, righe = self.esegui(None, self.vuoto)
+        self.assertIsInstance(errore, self.ar.ErroreRadar)
+        self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
+        self.assertIn("(elenco SRI vuoto)", righe[0]["dettaglio"])
+        self.assertEqual(self.inviati, [])
+
+    # --- v5.8: guasto lungo, un messaggio Telegram invece del fallimento
+
+    def test_guasto_lungo_un_solo_messaggio(self):
+        for minuti in (31, 200, 4000):     # 4000: nessuna lettura nel registro di oggi e di ieri
             errore, righe = self.esegui(minuti, self.vuoto)
-            self.assertIsInstance(errore, self.ar.ErroreRadar, minuti)
+            self.assertIsNone(errore, minuti)
             self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
-            self.assertIn("(elenco SRI vuoto)", righe[0]["dettaglio"])
+            self.assertEqual(len(self.inviati), 1)
+            self.assertTrue(self.inviati[0].startswith("⚠️ <b>RADAR NON DISPONIBILE</b>\n"))
+            self.assertIn("Avvisi di pioggia sospesi", self.inviati[0])
+            self.assertIn("avviso_guasto=1", righe[0]["dettaglio"])
+            self.assertGreater(self.salvati[0][0]["radar_outage"], 0)
+        errore, righe = self.esegui(300, self.vuoto, stato={"radar_outage": 1})   # già segnalato
+        self.assertIsNone(errore)
+        self.assertEqual((self.inviati, self.salvati), ([], []))
+        self.assertNotIn("avviso_guasto", righe[0]["dettaglio"])
+
+    def test_guasto_con_fulmini(self):
+        errore, righe = self.esegui(200, self.vuoto, att=self.lampi())
+        self.assertIsNone(errore)
+        self.assertEqual(len(self.inviati), 2)
+        self.assertIn("ATTIVITÀ ELETTRICA", self.inviati[0])
+        self.assertIn("Avvisi di fulmini dal satellite attivi", self.inviati[1])
+        stato = self.salvati[0][0]
+        self.assertTrue(stato["lightning_active"] and stato["radar_outage"])
+        self.assertEqual(len(self.salvati), 1)
+
+    def test_guasto_invio_non_riuscito_si_ripete(self):
+        def invio(testo):
+            raise RuntimeError("Telegram")
+        errore, righe = self.esegui(200, self.vuoto, invio=invio)
+        self.assertIsNone(errore)
+        self.assertEqual(self.salvati, [])
+        self.assertIn("avviso_guasto=errore RuntimeError", righe[0]["dettaglio"])
+
+    def test_ripristino_un_solo_messaggio(self):
+        for ultima in (0, None):           # con scansioni nuove / senza scansioni nuove
+            stato = {"radar_outage": 5}
+            if ultima is None:
+                stato["last_scan"] = 9_999_999_999_999
+            errore, righe = self.esegui(200, stato=stato)
+            self.assertIsNone(errore)
+            self.assertEqual(len(self.inviati), 1)
+            self.assertTrue(self.inviati[0].startswith("✅ <b>RADAR DI NUOVO DISPONIBILE</b>"))
+            self.assertEqual(self.salvati[-1][0]["radar_outage"], 0)
+            self.assertIn("avviso_ripristino=1", righe[-1]["dettaglio"])
+        errore, righe = self.esegui(10, stato={"radar_outage": 0})
+        self.assertEqual(self.inviati, [])
+        self.assertNotIn("ripristino", righe[-1]["dettaglio"])
+
+    def test_ripristino_non_inviato_si_ripete(self):
+        def invio(testo):
+            raise RuntimeError("Telegram")
+        errore, righe = self.esegui(200, stato={"radar_outage": 5}, invio=invio)
+        self.assertIsNone(errore)
+        self.assertTrue(all(s["radar_outage"] == 5 for s, _ in self.salvati))
+        self.assertIn("avviso_ripristino=errore RuntimeError", righe[-1]["dettaglio"])
 
     def test_simulazione_fallisce_sempre(self):
         errore, _ = self.esegui(10, self.vuoto, modo="--dry-run")
@@ -946,7 +1004,8 @@ class ErroriRadarTest(unittest.TestCase):
         self.assertIn("radar_tentativi_falliti=3", righe[0]["dettaglio"])
         self.assertNotIn("radar_diretto=", righe[0]["dettaglio"])
         errore, _ = self.esegui(40, self.vecchio)
-        self.assertIsInstance(errore, self.ar.ErroreElencoVecchio)   # oltre 30 minuti: fallita
+        self.assertIsNone(errore)                # v5.8: oltre 30 minuti un messaggio, non un fallimento
+        self.assertEqual(len(self.inviati), 1)
 
     def test_altri_errori_senza_scaricamento_diretto(self):
         def diretto(s):
