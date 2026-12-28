@@ -121,6 +121,18 @@ Versione 5.9 (28/12/2026, su richiesta di Michele): riserva IN PROVA (riserva_ma
   e scrive nella riga "errore_radar" il livello che ne risulterebbe ("riserva_prova=...");
 - nessun messaggio, nessuna modifica dello stato: le scansioni restano da elaborare e gli
   avvisi di pioggia restano sospesi finché il servizio radar non torna.
+
+Versione 6.0 (28/12/2026, su richiesta di Michele, dopo il confronto con il registro):
+- quando il radar non è leggibile, gli avvisi L1 e L2 partono dai dati della riserva, con le
+  stesse soglie e gli stessi episodi; il messaggio lo dichiara ed è senza mappa. L'avviso di
+  avvicinamento resta sospeso. Lo stato è lo stesso: quando il radar torna, una pioggia già
+  annunciata non viene annunciata di nuovo;
+- registro: "riserva=HH:MM Lx ..." nella riga "errore_radar" (dopo il motivo, "non riuscita" o
+  "non utilizzabile" se non serve); per ogni avviso inviato una riga in più con esito
+  "ok_riserva" e ruolo "riserva", esclusa dalle letture del radar vero;
+- il messaggio di guasto dice se gli avvisi di pioggia continuano con la riserva; se la
+  situazione cambia durante il guasto (riserva illeggibile da oltre 30 minuti, o di nuovo
+  leggibile) parte un messaggio. Stato: campo facoltativo "rain_suspended" (0/1).
 """
 import argparse
 import base64
@@ -128,6 +140,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 import time
 from copy import deepcopy
@@ -936,21 +949,39 @@ def lightning_changed(old, new):
     return any(old.get(k, v) != new.get(k, v) for k, v in fl.STATO_INIZIALE.items())
 
 
-def outage_message(absent, run_dt, lampi_attivi):
-    """Messaggio unico di guasto del servizio radar (v5.8)."""
+def rain_status_line(sospesi):
+    return ("🌧️ Avvisi di pioggia sospesi" if sospesi else
+            "🌧️ Avvisi di pioggia attivi con i dati di riserva (mappa ufficiale)\n"
+            "🟡 Avviso di pioggia in arrivo e mappa allegata sospesi")
+
+
+def outage_message(absent, run_dt, lampi_attivi, sospesi=True):
+    """Messaggio unico di guasto del servizio radar (v5.8; riserva v6.0)."""
     from datetime import timedelta
     import messaggi as ms
     ultima = (run_dt - timedelta(minutes=absent)).astimezone(ITALY)
     return (ms.intestazione("⚠️", "RADAR NON DISPONIBILE",
                             f"Radar Conversano · ultima lettura {ultima:%d/%m alle %H:%M}")
             + ms.SEP
-            + "🌧️ Avvisi di pioggia sospesi\n"
+            + rain_status_line(sospesi) + "\n"
             + ("⚡ Avvisi di fulmini dal satellite attivi" if lampi_attivi
                else "⚡ Anche i dati dei fulmini non sono disponibili in questo momento")
             + ms.SEP
             + "ℹ️ I dati radar della Protezione Civile non sono leggibili. Il sistema riprova da solo "
             "ogni 10 minuti circa: riceverai un altro messaggio quando tornano.\n"
             + ms.collegamento(RADAR_LINK))
+
+
+def rain_status_message(sospesi, run_dt):
+    """Cambio di situazione durante un guasto già segnalato (v6.0)."""
+    import messaggi as ms
+    titolo = "AVVISI DI PIOGGIA SOSPESI" if sospesi else "AVVISI DI PIOGGIA RIATTIVATI"
+    return (ms.intestazione("⚠️" if sospesi else "🛟", titolo,
+                            f"Radar Conversano · {run_dt.astimezone(ITALY):%d/%m alle %H:%M}")
+            + ms.SEP
+            + ("🌧️ Anche i dati di riserva della mappa ufficiale non sono leggibili" if sospesi
+               else rain_status_line(False))
+            + ms.SEP + "ℹ️ Il servizio radar della Protezione Civile è ancora fermo.")
 
 
 def radar_restored(state, run_dt, dry_run):
@@ -964,7 +995,7 @@ def radar_restored(state, run_dt, dry_run):
     import messaggi as ms
     text = (ms.intestazione("✅", "RADAR DI NUOVO DISPONIBILE",
                             f"Radar Conversano · {run_dt.astimezone(ITALY):%d/%m alle %H:%M}")
-            + ms.SEP + "🌧️ Avvisi di pioggia di nuovo attivi")
+            + ms.SEP + "🌧️ Tutti gli avvisi di pioggia attivi, con mappa e pioggia in arrivo")
     if dry_run:
         print("SOLO SIMULAZIONE, avviso non inviato:\n" + text)
     else:
@@ -972,16 +1003,84 @@ def radar_restored(state, run_dt, dry_run):
             send_telegram_html(text)
         except Exception as error:
             return state, f"avviso_ripristino=errore {type(error).__name__}"
-    return dict(state, radar_outage=0), "avviso_ripristino=1"
+    return dict(state, radar_outage=0, rain_suspended=0), "avviso_ripristino=1"
 
 
-def lightning_without_radar(att, state, sha, token, dry_run, absent=None, run_dt=None):
-    """Avviso di attività elettrica in un giro con il radar non leggibile (v5.6).
+RESERVE_LINE = "🛟 Dati di riserva dalla mappa ufficiale: servizio radar fermo, senza mappa allegata"
+RESERVE_READ = re.compile(r"\briserva=\d\d:\d\d ")
+STATE_KEYS = ("active", "level", "quiet", "last_scan", "last_alert_scan", "radar_outage", "rain_suspended")
+
+
+class NoMap:
+    """Contesto per make_sender senza dati per la mappa: messaggio di solo testo."""
+
+    def map_png(self, when, titolo, lampi=None):
+        return None, None
+
+
+def reserve_rain(state, att, avviso, token, run_dt, base, text_sender):
+    """Avvisi L1/L2 dai dati di riserva, con il radar non leggibile (v6.0).
+
+    Restituisce (stato, nota per il registro, righe degli avvisi inviati, riserva leggibile?).
+    Non solleva errori: la riserva non deve fermare gli avvisi di fulmini e di guasto.
+    """
+    import messaggi as ms
+    try:
+        log_done = 0
+        if token:
+            try:
+                log_done = last_processed_from_logs(token, run_dt)
+            except Exception as error:
+                print(f"Registro non letto: {type(error).__name__}", file=sys.stderr)
+        obs, times, latest = riserva_mappa.leggi_recenti(max(int(state["last_scan"]), log_done))
+        if not times:
+            ora = datetime.fromtimestamp(latest / 1000, ITALY).strftime("%H:%M")
+            return state, f"riserva={ora} già elaborata", [], True
+        seen = [riserva_mappa.riassunto(obs.get(t - STEP), obs[t]) for t in reversed(times) if obs.get(t)]
+        note = " | ".join(seen[:2])
+        usable = " L?" not in seen[0]
+        note = f"riserva={note}" if usable else f"riserva=non utilizzabile ({note})"
+        inner = make_sender(NoMap(), text_sender, None, att=att, avviso=avviso)
+
+        def send(text, when):
+            inner(ms.aggiungi_al_corpo(text, RESERVE_LINE), when)
+        try:
+            state, _, rows = process_scans(state, obs, times, run_dt, base, send)
+        except PartialFailure as failure:   # si riprova al prossimo giro
+            state, rows = failure.state, failure.rows
+            note += f"; avviso_riserva=errore {type(failure.error).__name__}"
+        alerts = [dict(r, esito="ok_riserva", ruolo_scansione="riserva")
+                  for r in rows if r.get("notifica_inviata") == 1]
+        if alerts:
+            note += "; avviso_riserva=" + ",".join(f"L{r['livello']}" for r in alerts)
+        return state, note, alerts, usable
+    except ErroreRadar as error:
+        return state, f"riserva=non riuscita ({error})", [], False
+    except Exception as error:
+        return state, f"riserva=errore {type(error).__name__}", [], False
+
+
+def minutes_without_reserve(token, run_dt, absent):
+    """Minuti dall'ultima riserva leggibile secondo il registro; al massimo absent.
+
+    absent (minuti senza radar) vale anche quando il registro non riporta nessuna lettura.
+    """
+    from datetime import timedelta
+    for day in (run_dt, run_dt - timedelta(days=1)):
+        times = [datetime.strptime(r["run_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                 for r in csv.DictReader(io.StringIO(read_log_text(token, log_path(day)) or ""))
+                 if RESERVE_READ.search(r.get("dettaglio") or "")]
+        if times:
+            return min(absent, (run_dt - max(times)).total_seconds() / 60)
+    return absent
+
+
+def alerts_without_radar(att, state, sha, token, dry_run, absent=None, run_dt=None, base=None):
+    """Avvisi in un giro con il radar non leggibile: fulmini (v5.6), guasto (v5.8), riserva (v6.0).
 
     state None: lo stato non era ancora stato letto. Restituisce (nota per il registro,
-    errore dello stato o None): un errore dello stato fa fallire l'esecuzione.
-    v5.8: se il radar manca da oltre RADAR_TOLERANCE_MIN (absent) invia anche, una sola
-    volta per guasto, il messaggio di radar non disponibile.
+    errore dello stato o None, righe degli avvisi di riserva): un errore dello stato fa
+    fallire l'esecuzione.
     """
     note = att.registro()
     if state is None:
@@ -989,41 +1088,64 @@ def lightning_without_radar(att, state, sha, token, dry_run, absent=None, run_dt
             try:
                 state, sha = load_state(token)
             except Exception as error:
-                return f"{note}; avviso_fulmini=errore stato non letto {describe_error(error)}", error
+                return f"{note}; avviso_fulmini=errore stato non letto {describe_error(error)}", error, []
         else:
             state = deepcopy(DEFAULT)
-    f_state, f_alert = fl.valuta_avviso(state, att)
-    sent = True
-    if f_alert:
-        text = fl.testo_avviso(att, None, RADAR_LINK)
+
+    def text_sender(text):
         if dry_run:
             print("SOLO SIMULAZIONE, avviso non inviato:\n" + text)
         else:
+            send_telegram_html(text)
+    f_state, f_alert = fl.valuta_avviso(state, att)
+    avviso = {"pendente": f_alert, "inviato": False}
+    # Pioggia dalla riserva: se parte un messaggio, l'avviso di fulmini si unisce a quello.
+    new_state, r_note, rows, usable = reserve_rain(
+        state, att, avviso, token, run_dt or datetime.now(timezone.utc), base or {}, text_sender)
+    sent = True
+    if f_alert and not avviso["inviato"]:
+        try:
+            text_sender(fl.testo_avviso(att, None, RADAR_LINK))
+        except Exception as error:  # stato non aggiornato: si riprova al prossimo giro
+            sent = False
+            note += f"; avviso_fulmini=errore {type(error).__name__}"
+    if sent:
+        note += f"; avviso_fulmini={int(f_alert)}" + (" (unito al messaggio radar)" if avviso.get("unito") else "")
+        new_state = dict(new_state, **f_state)
+    note += f"; {r_note}"
+    if not dry_run and absent is not None:
+        outage = int(state.get("radar_outage", 0))
+        suspended = int(state.get("rain_suspended", 1 if outage else 0))
+        text, key, now_suspended = None, "", int(not usable)
+        if not outage:
+            if absent > RADAR_TOLERANCE_MIN:
+                text, key = outage_message(absent, run_dt, att.disponibile, not usable), "avviso_guasto"
+        elif suspended and usable:
+            text, key = rain_status_message(False, run_dt), "avviso_riserva_attiva"
+        elif not suspended and not usable:
+            try:
+                lost = minutes_without_reserve(token, run_dt, absent)
+            except Exception:
+                lost = 0    # registro non leggibile: si decide al prossimo giro
+            if lost > RADAR_TOLERANCE_MIN:
+                text, key = rain_status_message(True, run_dt), "avviso_riserva_ferma"
+        if text:
             try:
                 send_telegram_html(text)
-            except Exception as error:  # stato non aggiornato: si riprova al prossimo giro
-                sent = False
-                note += f"; avviso_fulmini=errore {type(error).__name__}"
-    if sent:
-        note += f"; avviso_fulmini={int(f_alert)}"
-    new_state = dict(state, **f_state) if sent else dict(state)
-    if (absent is not None and absent > RADAR_TOLERANCE_MIN and not dry_run
-            and not int(state.get("radar_outage", 0))):
-        try:
-            send_telegram_html(outage_message(absent, run_dt, att.disponibile))
-            new_state["radar_outage"] = int(run_dt.timestamp() * 1000)
-            note += "; avviso_guasto=1"
-        except Exception as error:
-            note += f"; avviso_guasto=errore {type(error).__name__}"
+                new_state = dict(new_state, rain_suspended=now_suspended,
+                                 radar_outage=outage or int(run_dt.timestamp() * 1000))
+                note += f"; {key}=1"
+            except Exception as error:
+                note += f"; {key}=errore {type(error).__name__}"
     if not dry_run and (lightning_changed(state, new_state)
-                        or new_state.get("radar_outage", 0) != state.get("radar_outage", 0)):
+                        or any(new_state.get(k) != state.get(k) for k in STATE_KEYS)):
         try:
             nota = persist_state(token, new_state, sha)
         except Exception as error:
-            return f"{note}; {describe_error(error)}", error
+            return f"{note}; {describe_error(error)}", error, rows
         if nota:
             note += f"; {nota}"
-    return note, None
+    return note, None, rows
 
 
 def main():
@@ -1234,16 +1356,14 @@ def main():
             absent = None if args.dry_run else minutes_without_radar(token, run_dt)
             if absent is not None:
                 base["dettaglio"] += f"; radar_assente_da={absent:.0f} min"
-            state_error = None
+            state_error, reserve_rows = None, []
             if token or args.dry_run:
-                note, state_error = lightning_without_radar(
+                note, state_error, reserve_rows = alerts_without_radar(
                     scaricamento.risultato(run_dt), state, sha, token, args.dry_run,
-                    absent, run_dt)
+                    absent, run_dt, dict(base, dettaglio=f"evento={event}; dati di riserva"))
                 base["dettaglio"] += f"; {note}"
-            # v5.9, in prova: dopo ogni messaggio e salvataggio, scrive solo nel registro.
-            base["dettaglio"] += f"; {riserva_mappa.nota_di_prova()}"
             tolerated = absent is not None and state_error is None
-            write_log(args, [dict(base, esito="errore_radar")], run_dt)
+            write_log(args, [dict(base, esito="errore_radar")] + reserve_rows, run_dt)
             if not tolerated:
                 raise
             print(f"::warning::Radar non leggibile ({'; '.join(retry.reasons)}). Ultima lettura riuscita "

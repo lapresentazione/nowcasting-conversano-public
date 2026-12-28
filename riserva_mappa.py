@@ -1,12 +1,12 @@
-"""Riserva IN PROVA: pioggia letta dalle immagini della mappa ufficiale (v5.9, 28/12/2026).
+"""Riserva: pioggia letta dalle immagini della mappa ufficiale (v5.9 e v6.0, 28/12/2026).
 
 Quando il servizio API della Protezione Civile è fermo, la mappa pubblica
 radar.protezionecivile.it può continuare ad aggiornarsi: le sue immagini stanno in un
 deposito separato, da cui il sito le legge ogni 5 minuti. Questo modulo le legge allo stesso
 modo e le riporta sulla griglia del file SRI originale, così valgono gli stessi controlli.
 
-PROVA: il risultato finisce solo nella colonna dettaglio del registro. Nessun messaggio,
-nessuna modifica dello stato, nessuna scansione segnata come elaborata.
+Usata da alert_runner.py solo quando il servizio radar non è leggibile, per gli avvisi di
+pioggia entro 5 km (L1) e di precipitazioni intense entro 10 km (L2).
 
 Valore di una cella = rosso/255 x 100 mm/h (scala usata dal sito): gradini di 0,39 mm/h e
 massimo 100 mm/h. Trasparente = senza dato. Confronto con il registro, 14-28/12/2026, 1705
@@ -35,6 +35,7 @@ CRS_SRI = "+proj=tmerc +lat_0=42 +lon_0=12.5 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +un
 ORIGINE_X, ORIGINE_Y, CELLA_M = -600_000, 650_000, 1000
 MEZZO_LATO = 60           # celle attorno alla stazione (observe ne usa 45)
 TEMPO_MASSIMO_S = 25      # per tutta la lettura
+MAX_SCANSIONI = 4         # scansioni nuove per esecuzione: 20 minuti, cioè un giro saltato
 SENZA_DATO = -9999.0
 
 
@@ -94,36 +95,50 @@ def leggi_scansione(sessione, ts, scadenza):
         return observe(mem.read(), ts)
 
 
-def _riassunto(prima, dopo):
-    livello, motivo = evaluate(prima, dopo)
-    ora = datetime.fromtimestamp(dopo["when"] / 1000, ITALY).strftime("%H:%M")
-    simbolo = "L?" if "insufficiente" in motivo else f"L{livello}"
+def riassunto(prima, dopo):
+    """Es. "15:25 L1 punto=0.4 5km=2.0 10km=3.1 40km=8.6" (ora italiana, mm/h); L? = dati insufficienti."""
+    livello, motivo = (0, "insufficiente") if prima is None else evaluate(prima, dopo)
+    simbolo = "L?" if ("insufficiente" in motivo or "consecutive" in motivo) else f"L{livello}"
 
     def num(v):
         return "nd" if v is None else f"{v:.1f}"
     massimi = " ".join(f"{r}km={num(dopo['stats'][r]['max_mm_h'])}" for r in ("5", "10", "40"))
+    ora = datetime.fromtimestamp(dopo["when"] / 1000, ITALY).strftime("%H:%M")
     return f"{ora} {simbolo} punto={num(dopo['point'])} {massimi}"
 
 
-def nota_di_prova(adesso_ms=None):
-    """Testo per il registro: livello che la riserva avrebbe dato alle due scansioni più recenti.
+def leggi_recenti(fatte_fino, adesso_ms=None):
+    """Scansioni recenti dalle immagini, per la valutazione degli avvisi.
 
-    Non solleva mai errori: la prova non deve disturbare il resto dell'esecuzione.
+    fatte_fino: ora (ms) dell'ultima scansione già elaborata. Restituisce (osservazioni, ore
+    nuove in ordine, ora della più recente). Le ore nuove sono al massimo MAX_SCANSIONI;
+    un'osservazione vale None se la sua immagine manca. ErroreRadar se la più recente
+    pubblicata non è leggibile.
     """
-    try:
-        adesso_ms = time.time() * 1000 if adesso_ms is None else adesso_ms
-        scadenza = time.monotonic() + TEMPO_MASSIMO_S
-        motivi = []
-        with requests.Session() as sessione:
-            sessione.headers["User-Agent"] = HEADERS["User-Agent"]
-            for ultima in expected_times(adesso_ms):
-                try:
-                    c = leggi_scansione(sessione, ultima, scadenza)
-                    a, b = (leggi_scansione(sessione, ultima - k * STEP, scadenza) for k in (2, 1))
-                    return f"riserva_prova={_riassunto(b, c)} | {_riassunto(a, b)}"
-                except ErroreRadar as error:
-                    if str(error) not in motivi:
-                        motivi.append(str(error))
-        return f"riserva_prova=non riuscita ({', '.join(motivi) or 'nessuna scansione attesa'})"
-    except Exception as error:
-        return f"riserva_prova=errore {type(error).__name__}"
+    adesso_ms = time.time() * 1000 if adesso_ms is None else adesso_ms
+    scadenza = time.monotonic() + TEMPO_MASSIMO_S
+    motivi, oss = [], {}
+    with requests.Session() as sessione:
+        sessione.headers["User-Agent"] = HEADERS["User-Agent"]
+
+        def leggi(ts):
+            try:
+                return leggi_scansione(sessione, ts, scadenza)
+            except ErroreRadar as error:
+                motivo = str(error)
+            except (requests.RequestException, OSError) as error:  # OSError: immagine rovinata
+                motivo = type(error).__name__
+            if motivo not in motivi:
+                motivi.append(motivo)
+            return None
+        for ultima in expected_times(adesso_ms):
+            oss[ultima] = leggi(ultima)
+            if oss[ultima] is not None:
+                break
+        else:
+            raise ErroreRadar(", ".join(motivi) or "nessuna scansione attesa")
+        nuove = [t for t in range(ultima - (MAX_SCANSIONI - 1) * STEP, ultima + 1, STEP) if t > fatte_fino]
+        for t in ([nuove[0] - STEP] + nuove if nuove else []):
+            if t not in oss:
+                oss[t] = leggi(t)
+    return oss, nuove, ultima

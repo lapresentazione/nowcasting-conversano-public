@@ -348,43 +348,51 @@ class RiservaMappaTest(unittest.TestCase):
                 return type("R", (), {"status_code": codice(url), "content": buf.getvalue()})()
         self.rm.requests.Session = S
 
-    def nota(self):
-        return self.rm.nota_di_prova(self.ORA + 9 * 60_000)
+    def leggi(self, fatte_fino=0):
+        oss, nuove, ultima = self.rm.leggi_recenti(fatte_fino, self.ORA + 9 * 60_000)
+        return oss, nuove, [self.rm.riassunto(oss[t - STEP], oss[t]) for t in reversed(nuove) if oss[t]]
 
     def test_asciutto_e_indirizzi(self):
         self.deposito(lambda url: 0)
-        self.assertEqual(self.nota(), "riserva_prova=15:05 L0 punto=0.0 5km=0.0 10km=0.0 40km=0.0 | "
-                                      "15:00 L0 punto=0.0 5km=0.0 10km=0.0 40km=0.0")
+        oss, nuove, note = self.leggi()
+        self.assertEqual(nuove, [self.ORA - k * STEP for k in (3, 2, 1, 0)])
+        self.assertEqual(note[0], "15:05 L0 punto=0.0 5km=0.0 10km=0.0 40km=0.0")
         self.assertTrue(self.chieste[0].endswith("/SRI/2026/12/28/1405/7/69/47/sri.webp"), self.chieste[0])
-        self.assertLessEqual(len(self.chieste), 12)
+        self.assertLessEqual(len(self.chieste), 20)
+
+    def test_solo_scansioni_nuove(self):
+        self.deposito(lambda url: 0)
+        self.assertEqual(self.leggi(self.ORA - STEP)[1], [self.ORA])
+        self.assertEqual(self.leggi(self.ORA)[1], [])
 
     def test_livelli(self):
         self.deposito(lambda url: 5)       # 1,96 mm/h ovunque
-        self.assertIn("15:05 L1 punto=2.0", self.nota())
+        self.assertTrue(self.leggi()[2][0].startswith("15:05 L1 punto=2.0"))
         self.deposito(lambda url: 51)      # 20 mm/h ovunque
-        self.assertIn("15:05 L2 punto=20.0", self.nota())
+        self.assertTrue(self.leggi()[2][0].startswith("15:05 L2 punto=20.0"))
         self.deposito(lambda url: 51 if "/1405/" in url else 0)   # una sola scansione non basta
-        self.assertIn("15:05 L0 punto=20.0", self.nota())
+        self.assertTrue(self.leggi()[2][0].startswith("15:05 L0 punto=20.0"))
 
     def test_senza_dato(self):
         self.deposito(lambda url: 0, alfa=0)
-        self.assertIn("15:05 L? punto=nd 5km=nd", self.nota())
+        self.assertTrue(self.leggi()[2][0].startswith("15:05 L? punto=nd 5km=nd"))
 
-    def test_ultima_non_pubblicata_passa_alla_precedente(self):
+    def test_immagini_mancanti(self):
         self.deposito(lambda url: 0, codice=lambda url: 403 if "/1405/" in url else 200)
-        self.assertTrue(self.nota().startswith("riserva_prova=15:00 L0"))
+        self.assertTrue(self.leggi()[2][0].startswith("15:00 L0"))
+        self.deposito(lambda url: 0, codice=lambda url: 403 if "/1400/" in url else 200)
+        oss, nuove, note = self.leggi()
+        self.assertIsNone(oss[self.ORA - STEP])
+        self.assertTrue(note[0].startswith("15:05 L?"))
 
     def test_deposito_fermo_o_cambiato(self):
+        from nowcasting import ErroreRadar
         self.deposito(lambda url: 0, codice=lambda url: 403)
-        self.assertEqual(self.nota(), "riserva_prova=non riuscita (immagine non disponibile (HTTP 403))")
+        with self.assertRaisesRegex(ErroreRadar, "^immagine non disponibile .HTTP 403.$"):
+            self.leggi()
         self.deposito(lambda url: 9, verde=9)
-        self.assertEqual(self.nota(), "riserva_prova=non riuscita (immagine della mappa con colori inattesi)")
-
-    def test_errori_mai_propagati(self):
-        def rotta():
-            raise RuntimeError("https://segreto")
-        self.rm.requests.Session = rotta
-        self.assertEqual(self.nota(), "riserva_prova=errore RuntimeError")
+        with self.assertRaisesRegex(ErroreRadar, "colori inattesi"):
+            self.leggi()
 
 
 if __name__ == "__main__":
@@ -888,7 +896,7 @@ class ErroriRadarTest(unittest.TestCase):
     # --- esecuzione completa con --notify
 
     def esegui(self, minuti_fa, elenco=None, osserva=None, modo="--notify", att=None, stato=None,
-               invio=None, salva=None, leggi=None):
+               invio=None, salva=None, leggi=None, riserva=None, dettaglio=""):
         """Esegue main(); restituisce (eccezione o None, righe di registro scritte)."""
         import contextlib
         import os
@@ -900,7 +908,12 @@ class ErroriRadarTest(unittest.TestCase):
         ar.start_lightning = lambda run_dt: type("A", (), {
             "risultato": lambda self, ora: att or ar.fl.Attivita.non_disponibile("prova")})()
         self.inviati, self.salvati = [], []
-        ar.riserva_mappa = type("R", (), {"nota_di_prova": staticmethod(lambda: "riserva_prova=X")})
+        import riserva_mappa
+
+        def ferma(fatte_fino):
+            raise ar.ErroreRadar("X")
+        ar.riserva_mappa = type("R", (), {"leggi_recenti": staticmethod(riserva or ferma),
+                                          "riassunto": staticmethod(riserva_mappa.riassunto)})
         ar.load_state = leggi or (lambda token: (dict(DEFAULT, **(stato or {})), "sha"))
         ar.persist_state = salva or (lambda token, s, sha: self.salvati.append((s, sha)))
         ar.send_telegram_html = invio or self.inviati.append
@@ -911,7 +924,8 @@ class ErroriRadarTest(unittest.TestCase):
             if minuti_fa is None:
                 raise RuntimeError("registro non leggibile")
             t = adesso - timedelta(minutes=minuti_fa)
-            return append_csv("", [{"run_utc": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "esito": "ok"}]) \
+            return append_csv("", [{"run_utc": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "esito": "ok",
+                                    "dettaglio": dettaglio}]) \
                 if path == log_path(t) else ""
         ar.read_log_text = registro
         self.scansione = int(adesso.timestamp() * 1000) // STEP * STEP - STEP
@@ -942,7 +956,7 @@ class ErroriRadarTest(unittest.TestCase):
         self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
         self.assertEqual(righe[0]["dettaglio"],
                          "evento=prova; radar_tentativi_falliti=3 (elenco SRI vuoto); radar_assente_da=10 min; "
-                         "fulmini=non disponibili (prova); avviso_fulmini=0; riserva_prova=X")
+                         "fulmini=non disponibili (prova); avviso_fulmini=0; riserva=non riuscita (X)")
         self.assertEqual((self.inviati, self.salvati), ([], []))
         self.assertIn("::warning::Radar non leggibile (elenco SRI vuoto)", self.uscita.getvalue())
 
@@ -1050,7 +1064,7 @@ class ErroriRadarTest(unittest.TestCase):
         errore, righe = self.esegui(10)
         self.assertIsNone(errore)
         self.assertNotIn("radar_tentativi_falliti", righe[-1]["dettaglio"])
-        self.assertNotIn("riserva_prova", righe[-1]["dettaglio"])   # solo a radar fermo
+        self.assertNotIn("riserva", righe[-1]["dettaglio"])   # solo a radar fermo
 
     # --- v5.7: elenco vecchio, scaricamento diretto
 
@@ -1199,7 +1213,7 @@ class ErroriRadarTest(unittest.TestCase):
             self.assertEqual((sha, stato["last_scan"], stato["active"]), ("sha", 0, False))
             self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
             self.assertIn("fulmini=2 entro 40 km, 2 entro 30 km in 20 min", righe[0]["dettaglio"])
-            self.assertTrue(righe[0]["dettaglio"].endswith("avviso_fulmini=1; riserva_prova=X"))
+            self.assertTrue(righe[0]["dettaglio"].endswith("avviso_fulmini=1; riserva=non riuscita (X)"))
 
     def test_fulmini_nessun_doppione(self):
         att = self.lampi()
@@ -1222,7 +1236,7 @@ class ErroriRadarTest(unittest.TestCase):
             raise self.ar.StateSaveError("HTTP 502, poi HTTP 503")
         errore, righe = self.esegui(10, self.vuoto, att=self.lampi(), salva=salva)
         self.assertIsNotNone(errore)
-        self.assertIn("avviso_fulmini=1; StateSaveError HTTP 502, poi HTTP 503", righe[0]["dettaglio"])
+        self.assertIn("avviso_fulmini=1; riserva=non riuscita (X); StateSaveError HTTP 502, poi HTTP 503", righe[0]["dettaglio"])
 
         def leggi(token):
             raise ValueError("Versione stato non riconosciuta")
@@ -1230,6 +1244,131 @@ class ErroriRadarTest(unittest.TestCase):
         self.assertIsNotNone(errore)
         self.assertEqual(self.inviati, [])
         self.assertIn("avviso_fulmini=errore stato non letto ValueError", righe[0]["dettaglio"])
+
+    # --- v6.0: avvisi di pioggia dalla riserva
+
+    def riserva(self, *livelli, buona=True):
+        """leggi_recenti finta: una scansione per livello (l'ultima è la più recente)."""
+        ultima = int(datetime.now(timezone.utc).timestamp() * 1000) // STEP * STEP - 2 * STEP
+        celle = {0: (0.0, 0, 0, 0), 1: (2.0, 9, 0, 0), 2: (20.0, 9, 9, 9)}
+
+        def oss(t, liv):
+            m, a, b, c = celle[liv]
+            st = {r: {"coverage": 1.0 if buona else 0.2, "max_mm_h": m, "cells_ge_1": a,
+                      "cells_ge_5": b, "cells_ge_10": c} for r in ("5", "10", "20", "40")}
+            return {"when": t, "point": m, "stats": st}
+        ore = [ultima - k * STEP for k in range(len(livelli) - 1, -1, -1)]
+        self.ultima = ultima
+
+        def leggi(fatte_fino):
+            self.fatte_fino = fatte_fino
+            tutte = {t: oss(t, l) for t, l in zip(ore, livelli)}
+            return tutte, [t for t in ore[1:] if t > fatte_fino], ultima
+        return leggi
+
+    def test_riserva_avvisa_e_dichiara_la_fonte(self):
+        for livello, titolo in ((1, "🟠 <b>PIOGGIA ENTRO 5 KM</b>"),
+                                (2, "🔴 <b>PRECIPITAZIONI INTENSE ENTRO 10 KM</b>")):
+            errore, righe = self.esegui(10, self.vuoto, riserva=self.riserva(livello, livello))
+            self.assertIsNone(errore)
+            self.assertEqual(len(self.inviati), 1)
+            self.assertTrue(self.inviati[0].startswith(titolo), self.inviati[0])
+            self.assertIn("Dati di riserva dalla mappa ufficiale: servizio radar fermo", self.inviati[0])
+            stato = self.salvati[0][0]
+            self.assertEqual((stato["active"], stato["level"], stato["last_scan"]), (True, livello, self.ultima))
+            self.assertEqual([r["esito"] for r in righe], ["errore_radar", "ok_riserva"])
+            self.assertRegex(righe[0]["dettaglio"], rf"; riserva=\d\d:\d\d L{livello} .*; avviso_riserva=L{livello}$")
+            # la verifica settimanale legge scan_utc e livello di ogni riga con notifica_inviata=1
+            self.assertFalse(righe[0]["notifica_inviata"])
+            self.assertEqual((righe[1]["notifica_inviata"], righe[1]["livello"]), (1, livello))
+            self.assertTrue(righe[1]["scan_utc"])
+            # le righe della riserva non contano come letture del radar
+            testo = append_csv("", righe)
+            self.assertIsNone(self.ar.last_radar_read(testo))
+            self.assertEqual(last_processed_in_log(testo), 0)
+
+    def test_riserva_nessun_doppione(self):
+        lettura = self.riserva(1, 1)
+        attivo = {"active": True, "level": 1, "last_scan": self.ultima - STEP}
+        errore, righe = self.esegui(10, self.vuoto, stato=attivo, riserva=lettura)
+        self.assertEqual((errore, self.inviati, len(righe)), (None, [], 1))
+        errore, righe = self.esegui(10, self.vuoto, stato=dict(attivo, last_scan=self.ultima), riserva=lettura)
+        self.assertEqual((self.inviati, self.salvati), ([], []))
+        self.assertRegex(righe[0]["dettaglio"], r"riserva=\d\d:\d\d già elaborata$")
+
+    def test_ritorno_del_radar_non_ripete_l_avviso(self):
+        self.esegui(10, self.vuoto, riserva=self.riserva(1, 1))
+        dopo = self.salvati[0][0]
+
+        def pioggia(raw, when):
+            return dict(self.obs_ok(raw, when), stats={r: {"coverage": 1.0, "max_mm_h": 2.0, "cells_ge_1": 9,
+                                                           "cells_ge_5": 0, "cells_ge_10": 0}
+                                                       for r in ("5", "10", "20", "40")})
+        errore, righe = self.esegui(10, osserva=pioggia, stato=dopo)
+        self.assertEqual((errore, self.inviati), (None, []))
+
+    def test_riserva_asciutta_o_insufficiente(self):
+        _, righe = self.esegui(10, self.vuoto, riserva=self.riserva(0, 0))
+        self.assertEqual((self.inviati, self.salvati, len(righe)), ([], [], 1))
+        self.assertRegex(righe[0]["dettaglio"], r"riserva=\d\d:\d\d L0 ")
+        _, righe = self.esegui(10, self.vuoto, riserva=self.riserva(2, 2, buona=False))
+        self.assertEqual(self.inviati, [])
+        self.assertIn("riserva=non utilizzabile (", righe[0]["dettaglio"])
+
+    def test_riserva_invio_non_riuscito_si_ripete(self):
+        def invio(testo):
+            raise RuntimeError("Telegram")
+        errore, righe = self.esegui(10, self.vuoto, riserva=self.riserva(1, 1), invio=invio)
+        self.assertEqual((errore, self.salvati, len(righe)), (None, [], 1))
+        self.assertIn("avviso_riserva=errore RuntimeError", righe[0]["dettaglio"])
+
+    def test_riserva_difetto_non_ferma_i_fulmini(self):
+        def difetto(fatte_fino):
+            raise TypeError("https://segreto")
+        errore, righe = self.esegui(10, self.vuoto, att=self.lampi(), riserva=difetto)
+        self.assertIsNone(errore)
+        self.assertEqual(len(self.inviati), 1)
+        self.assertIn("avviso_fulmini=1; riserva=errore TypeError", righe[0]["dettaglio"])
+
+    def test_riserva_e_fulmini_un_solo_messaggio(self):
+        errore, righe = self.esegui(10, self.vuoto, att=self.lampi(), riserva=self.riserva(1, 1))
+        self.assertIsNone(errore)
+        self.assertEqual(len(self.inviati), 1)
+        self.assertIn("ANCHE ATTIVITÀ ELETTRICA", self.inviati[0])
+        self.assertIn("avviso_fulmini=1 (unito al messaggio radar)", righe[0]["dettaglio"])
+        self.assertTrue(self.salvati[0][0]["lightning_active"] and self.salvati[0][0]["active"])
+
+    def test_messaggio_di_guasto_con_riserva(self):
+        self.esegui(200, self.vuoto, riserva=self.riserva(0, 0))
+        self.assertEqual(len(self.inviati), 1)
+        self.assertIn("Avvisi di pioggia attivi con i dati di riserva", self.inviati[0])
+        self.assertNotIn("Avvisi di pioggia sospesi", self.inviati[0])
+        self.assertEqual(self.salvati[0][0]["rain_suspended"], 0)
+
+    def test_cambi_di_situazione_durante_il_guasto(self):
+        buona = self.riserva(0, 0)
+        # guasto già segnalato dalla 5.8 come "sospesi": un solo messaggio di riattivazione
+        _, righe = self.esegui(200, self.vuoto, stato={"radar_outage": 5}, riserva=buona)
+        self.assertEqual(len(self.inviati), 1)
+        self.assertIn("AVVISI DI PIOGGIA RIATTIVATI", self.inviati[0])
+        self.assertIn("avviso_riserva_attiva=1", righe[0]["dettaglio"])
+        stato = self.salvati[0][0]
+        self.assertEqual((stato["radar_outage"], stato["rain_suspended"]), (5, 0))
+        self.esegui(200, self.vuoto, stato=stato, riserva=buona)
+        self.assertEqual((self.inviati, self.salvati), ([], []))
+        # riserva illeggibile: messaggio solo oltre 30 minuti dall'ultima lettura
+        letta = "evento=prova; riserva=10:00 L0 punto=0.0"
+        self.esegui(20, self.vuoto, stato=stato, dettaglio=letta)
+        self.assertEqual(self.inviati, [])
+        self.esegui(45, self.vuoto, stato=stato, dettaglio=letta)
+        self.assertEqual(len(self.inviati), 1)
+        self.assertIn("AVVISI DI PIOGGIA SOSPESI", self.inviati[0])
+        self.assertEqual(self.salvati[0][0]["rain_suspended"], 1)
+
+    def test_riserva_in_simulazione_non_invia(self):
+        self.esegui(10, self.vuoto, riserva=self.riserva(1, 1), modo="--dry-run")
+        self.assertEqual((self.inviati, self.salvati), ([], []))
+        self.assertIn("PIOGGIA ENTRO 5 KM", self.uscita.getvalue())
 
     def test_fulmini_simulazione_non_invia(self):
         self.esegui(10, self.vuoto, att=self.lampi(), modo="--dry-run")
