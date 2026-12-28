@@ -115,6 +115,12 @@ Michele: un'email di GitHub a ogni giro):
 - stato: nuovo campo facoltativo "radar_outage" (ora del messaggio di guasto, 0 = nessuno);
 - registro: "avviso_guasto=1" e "avviso_ripristino=1" (o "=errore ..."), solo quando servono;
 - registro o stato illeggibili, Telegram, difetti del programma: l'esecuzione fallisce ancora.
+
+Versione 5.9 (28/12/2026, su richiesta di Michele): riserva IN PROVA (riserva_mappa.py):
+- solo quando il radar non è leggibile, legge la pioggia dalle immagini della mappa ufficiale
+  e scrive nella riga "errore_radar" il livello che ne risulterebbe ("riserva_prova=...");
+- nessun messaggio, nessuna modifica dello stato: le scansioni restano da elaborare e gli
+  avvisi di pioggia restano sospesi finché il servizio radar non torna.
 """
 import argparse
 import base64
@@ -130,6 +136,7 @@ from datetime import datetime, timezone
 import requests
 from rasterio.errors import RasterioError
 import fulmini as fl
+import riserva_mappa
 from nowcasting import (new_session, last_product_time, download_raw, observe,
                         evaluate, message, ErroreRadar, ErroreElencoVecchio,
                         download_expected, ITALY, STEP)
@@ -1233,6 +1240,8 @@ def main():
                     scaricamento.risultato(run_dt), state, sha, token, args.dry_run,
                     absent, run_dt)
                 base["dettaglio"] += f"; {note}"
+            # v5.9, in prova: dopo ogni messaggio e salvataggio, scrive solo nel registro.
+            base["dettaglio"] += f"; {riserva_mappa.nota_di_prova()}"
             tolerated = absent is not None and state_error is None
             write_log(args, [dict(base, esito="errore_radar")], run_dt)
             if not tolerated:

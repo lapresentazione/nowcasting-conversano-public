@@ -309,6 +309,84 @@ class LogReadTest(unittest.TestCase):
             self.assertGreater(last_processed_in_log(fh.read()), 0)
 
 
+class RiservaMappaTest(unittest.TestCase):
+    """v5.9: riserva in prova dalle immagini della mappa ufficiale."""
+
+    ORA = 1_798_466_700_000   # 28/12/2026 14:05 UTC
+
+    def setUp(self):
+        import riserva_mappa
+        self.rm = riserva_mappa
+        self.vera = riserva_mappa.requests.Session
+        self.chieste = []
+
+    def tearDown(self):
+        self.rm.requests.Session = self.vera
+
+    def deposito(self, rosso, alfa=255, codice=lambda url: 200, verde=0):
+        """Sessione finta: immagini uniformi, con rosso(url) come valore."""
+        import numpy as np
+        from PIL import Image
+        prova = self
+
+        class S:
+            def __init__(self):
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def get(self, url, **k):
+                prova.chieste.append(url)
+                im = np.zeros((256, 256, 4), dtype="uint8")
+                im[..., 0], im[..., 1], im[..., 3] = rosso(url), verde, alfa
+                buf = io.BytesIO()
+                Image.fromarray(im, "RGBA").save(buf, "WEBP", lossless=True, exact=True)
+                return type("R", (), {"status_code": codice(url), "content": buf.getvalue()})()
+        self.rm.requests.Session = S
+
+    def nota(self):
+        return self.rm.nota_di_prova(self.ORA + 9 * 60_000)
+
+    def test_asciutto_e_indirizzi(self):
+        self.deposito(lambda url: 0)
+        self.assertEqual(self.nota(), "riserva_prova=15:05 L0 punto=0.0 5km=0.0 10km=0.0 40km=0.0 | "
+                                      "15:00 L0 punto=0.0 5km=0.0 10km=0.0 40km=0.0")
+        self.assertTrue(self.chieste[0].endswith("/SRI/2026/12/28/1405/7/69/47/sri.webp"), self.chieste[0])
+        self.assertLessEqual(len(self.chieste), 12)
+
+    def test_livelli(self):
+        self.deposito(lambda url: 5)       # 1,96 mm/h ovunque
+        self.assertIn("15:05 L1 punto=2.0", self.nota())
+        self.deposito(lambda url: 51)      # 20 mm/h ovunque
+        self.assertIn("15:05 L2 punto=20.0", self.nota())
+        self.deposito(lambda url: 51 if "/1405/" in url else 0)   # una sola scansione non basta
+        self.assertIn("15:05 L0 punto=20.0", self.nota())
+
+    def test_senza_dato(self):
+        self.deposito(lambda url: 0, alfa=0)
+        self.assertIn("15:05 L? punto=nd 5km=nd", self.nota())
+
+    def test_ultima_non_pubblicata_passa_alla_precedente(self):
+        self.deposito(lambda url: 0, codice=lambda url: 403 if "/1405/" in url else 200)
+        self.assertTrue(self.nota().startswith("riserva_prova=15:00 L0"))
+
+    def test_deposito_fermo_o_cambiato(self):
+        self.deposito(lambda url: 0, codice=lambda url: 403)
+        self.assertEqual(self.nota(), "riserva_prova=non riuscita (immagine non disponibile (HTTP 403))")
+        self.deposito(lambda url: 9, verde=9)
+        self.assertEqual(self.nota(), "riserva_prova=non riuscita (immagine della mappa con colori inattesi)")
+
+    def test_errori_mai_propagati(self):
+        def rotta():
+            raise RuntimeError("https://segreto")
+        self.rm.requests.Session = rotta
+        self.assertEqual(self.nota(), "riserva_prova=errore RuntimeError")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -822,6 +900,7 @@ class ErroriRadarTest(unittest.TestCase):
         ar.start_lightning = lambda run_dt: type("A", (), {
             "risultato": lambda self, ora: att or ar.fl.Attivita.non_disponibile("prova")})()
         self.inviati, self.salvati = [], []
+        ar.riserva_mappa = type("R", (), {"nota_di_prova": staticmethod(lambda: "riserva_prova=X")})
         ar.load_state = leggi or (lambda token: (dict(DEFAULT, **(stato or {})), "sha"))
         ar.persist_state = salva or (lambda token, s, sha: self.salvati.append((s, sha)))
         ar.send_telegram_html = invio or self.inviati.append
@@ -863,7 +942,7 @@ class ErroriRadarTest(unittest.TestCase):
         self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
         self.assertEqual(righe[0]["dettaglio"],
                          "evento=prova; radar_tentativi_falliti=3 (elenco SRI vuoto); radar_assente_da=10 min; "
-                         "fulmini=non disponibili (prova); avviso_fulmini=0")
+                         "fulmini=non disponibili (prova); avviso_fulmini=0; riserva_prova=X")
         self.assertEqual((self.inviati, self.salvati), ([], []))
         self.assertIn("::warning::Radar non leggibile (elenco SRI vuoto)", self.uscita.getvalue())
 
@@ -971,6 +1050,7 @@ class ErroriRadarTest(unittest.TestCase):
         errore, righe = self.esegui(10)
         self.assertIsNone(errore)
         self.assertNotIn("radar_tentativi_falliti", righe[-1]["dettaglio"])
+        self.assertNotIn("riserva_prova", righe[-1]["dettaglio"])   # solo a radar fermo
 
     # --- v5.7: elenco vecchio, scaricamento diretto
 
@@ -1119,7 +1199,7 @@ class ErroriRadarTest(unittest.TestCase):
             self.assertEqual((sha, stato["last_scan"], stato["active"]), ("sha", 0, False))
             self.assertEqual([r["esito"] for r in righe], ["errore_radar"])
             self.assertIn("fulmini=2 entro 40 km, 2 entro 30 km in 20 min", righe[0]["dettaglio"])
-            self.assertTrue(righe[0]["dettaglio"].endswith("avviso_fulmini=1"))
+            self.assertTrue(righe[0]["dettaglio"].endswith("avviso_fulmini=1; riserva_prova=X"))
 
     def test_fulmini_nessun_doppione(self):
         att = self.lampi()
