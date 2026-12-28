@@ -133,6 +133,9 @@ Versione 6.0 (28/12/2026, su richiesta di Michele, dopo il confronto con il regi
 - il messaggio di guasto dice se gli avvisi di pioggia continuano con la riserva; se la
   situazione cambia durante il guasto (riserva illeggibile da oltre 30 minuti, o di nuovo
   leggibile) parte un messaggio. Stato: campo facoltativo "rain_suspended" (0/1).
+
+Versione 6.1 (28/12/2026, su richiesta di Michele): secondo tentativo per i dati dei fulmini
+  se non arrivano entro 25 secondi (vedi fulmini.py). Regole e messaggi invariati.
 """
 import argparse
 import base64

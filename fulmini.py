@@ -20,11 +20,16 @@ Versione 5.2 (23/11/2026): nel registro, oltre al tipo di errore, il testo dei m
 scritti qui (ErroreLampi) e il codice HTTP; mai il testo di errori esterni.
 Versione 5.3 (23/11/2026): nel registro anche i lampi entro RAGGIO_TENUTI_KM (75 km) negli
 stessi FINESTRA_MIN minuti, con il più vicino: serve solo alla verifica, non ai messaggi.
+Versione 6.1 (28/12/2026, su richiesta di Michele): secondo tentativo in parallelo se i dati
+non arrivano entro SECONDO_DOPO_S secondi (nel 3,4% dei giri lo scaricamento superava i 90
+secondi, probabilmente per una richiesta rimasta appesa). Il tempo massimo non cambia. Registro:
+"fulmini_tentativi=2 (riuscito il N, S s)", solo quando il secondo tentativo è partito.
 """
 import io
 import math
 import os
 import threading
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -46,6 +51,7 @@ RAGGIO_TENUTI_KM = 75      # lampi conservati (la mappa copre +-50 km, cioè fin
 PACCHETTI = 3              # 3 pacchetti da 10 minuti = 30 minuti
 DATI_VECCHI_MIN = 35       # oltre, i dati satellitari sono considerati non disponibili
 TEMPO_MAX_S = 90           # tempo massimo per scaricare i lampi
+SECONDO_DOPO_S = 25        # oltre, secondo tentativo in parallelo (v6.1)
 NOTA_SATELLITE = ("Lampi rilevati dal satellite EUMETSAT, comprese le scariche tra nube e nube: "
                   "indicano attività elettrica a quella distanza, non necessariamente fulmini a terra.")
 
@@ -81,10 +87,14 @@ def _trova(ds, nome):
     return None
 
 
+# La libreria netCDF non può lavorare in due thread insieme: un file alla volta (v6.1).
+_LETTURA_NC = threading.Lock()
+
+
 def leggi_lampi_nc(contenuto):
     """Bytes di un file netCDF LFL -> (tempi UTC in secondi Unix, lat, lon) come array."""
     import netCDF4
-    with netCDF4.Dataset("lfl.nc", memory=contenuto) as ds:
+    with _LETTURA_NC, netCDF4.Dataset("lfl.nc", memory=contenuto) as ds:
         lat, lon, t = _trova(ds, "latitude"), _trova(ds, "longitude"), _trova(ds, "flash_time")
         if lat is None or lon is None or t is None:
             raise ValueError("variabili latitude/longitude/flash_time assenti")
@@ -161,29 +171,78 @@ def scarica(ora_utc, pacchetti=PACCHETTI):
 
 
 class Scaricamento:
-    """Scarica i lampi in parallelo al radar, con un tempo massimo (mai bloccante)."""
+    """Scarica i lampi in parallelo al radar, con un tempo massimo (mai bloccante).
 
-    def __init__(self, ora_utc, funzione=scarica):
-        self.inizio = datetime.now(timezone.utc)
+    v6.1: se il primo tentativo non ha dato i dati entro secondo_dopo_s, o è fallito prima, ne
+    parte un secondo in parallelo; vale il primo che riesce. Nessun secondo tentativo dopo un
+    ErroreLampi (chiavi assenti, nessun pacchetto recente): la risposta sarebbe la stessa.
+    """
+
+    def __init__(self, ora_utc, funzione=scarica, secondo_dopo_s=SECONDO_DOPO_S):
+        self.inizio = time.monotonic()
         self.esito, self.errore = None, None
-        self._thread = threading.Thread(target=self._lavora, args=(funzione, ora_utc), daemon=True)
-        self._thread.start()
+        self.riuscito, self.durata_s = 0, None   # numero del tentativo riuscito (0 = nessuno)
+        self.tentativi, self._in_corso, self._deciso = 0, 0, False
+        self._definitivo = False
+        self._cambio = threading.Condition()
+        self._avvia(funzione, ora_utc)
+        threading.Thread(target=self._sorveglia, args=(funzione, ora_utc, secondo_dopo_s),
+                         daemon=True).start()
 
-    def _lavora(self, funzione, ora_utc):
+    def _avvia(self, funzione, ora_utc):
+        with self._cambio:
+            self.tentativi += 1
+            self._in_corso += 1
+            numero = self.tentativi
+        threading.Thread(target=self._lavora, args=(funzione, ora_utc, numero), daemon=True).start()
+
+    def _lavora(self, funzione, ora_utc, numero):
+        esito, errore, definitivo = None, None, False
         try:
-            self.esito = funzione(ora_utc)
+            esito = funzione(ora_utc)
         except Exception as error:  # solo testi sicuri: vedi descrivi_errore
-            self.errore = descrivi_errore(error)
+            errore, definitivo = descrivi_errore(error), isinstance(error, ErroreLampi)
+        with self._cambio:
+            self._in_corso -= 1
+            if errore:
+                self.errore, self._definitivo = errore, definitivo
+            elif not self.riuscito:
+                self.esito, self.riuscito = esito, numero
+                self.durata_s = time.monotonic() - self.inizio
+            self._cambio.notify_all()
+
+    def _sorveglia(self, funzione, ora_utc, secondo_dopo_s):
+        with self._cambio:
+            self._cambio.wait_for(lambda: self.riuscito or self.errore, timeout=secondo_dopo_s)
+            serve = not self.riuscito and not self._definitivo
+        if serve:
+            self._avvia(funzione, ora_utc)
+        with self._cambio:
+            self._deciso = True
+            self._cambio.notify_all()
+
+    def _nota(self):
+        """Per il registro, solo quando è partito il secondo tentativo."""
+        if self.tentativi < 2:
+            return ""
+        if not self.riuscito:
+            return "fulmini_tentativi=2 (nessuno riuscito)"
+        return f"fulmini_tentativi=2 (riuscito il {self.riuscito}, {self.durata_s:.0f} s)"
 
     def risultato(self, ora_utc, tempo_max_s=TEMPO_MAX_S):
         """Attività elettrica pronta per l'uso (Attivita), anche se non disponibile."""
-        trascorso = (datetime.now(timezone.utc) - self.inizio).total_seconds()
-        self._thread.join(max(0.0, tempo_max_s - trascorso))
-        if self._thread.is_alive():
-            return Attivita.non_disponibile("tempo scaduto")
-        if self.errore:
-            return Attivita.non_disponibile(f"errore {self.errore}")
-        return costruisci(self.esito, ora_utc)
+        with self._cambio:
+            resta = max(0.0, tempo_max_s - (time.monotonic() - self.inizio))
+            self._cambio.wait_for(
+                lambda: self.riuscito or (self._deciso and not self._in_corso), timeout=resta)
+            if self.riuscito:
+                att = costruisci(self.esito, ora_utc)
+            elif self._in_corso or not self._deciso:
+                att = Attivita.non_disponibile("tempo scaduto")
+            else:
+                att = Attivita.non_disponibile(f"errore {self.errore}")
+            att.nota = self._nota()
+        return att
 
 
 # ------------------------------------------------------------- elaborazione
@@ -194,6 +253,7 @@ class Attivita:
     def __init__(self, fine=None, t=(), lat=(), lon=(), motivo=""):
         self.disponibile = fine is not None
         self.motivo = motivo
+        self.nota = ""             # tentativi di scaricamento, per il registro (v6.1)
         self.fine = fine
         self.t = np.asarray(t, dtype=float)
         self.lat = np.asarray(lat, dtype=float)
@@ -254,6 +314,9 @@ class Attivita:
 
     def registro(self):
         """Testo per la colonna dettaglio del registro."""
+        return "; ".join(x for x in (self._riepilogo(), self.nota) if x)
+
+    def _riepilogo(self):
         if not self.disponibile:
             return f"fulmini=non disponibili ({self.motivo})"
         v = self.piu_vicino(RAGGIO_RIGA_KM)

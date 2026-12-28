@@ -365,6 +365,75 @@ class ScaricamentoTest(unittest.TestCase):
         self.assertEqual(att.conta(40), 1)
 
 
+class SecondoTentativoTest(unittest.TestCase):
+    """v6.1: secondo tentativo in parallelo."""
+
+    def prova(self, *comportamenti, dopo=0.1, massimo=3):
+        """Un comportamento per tentativo: (attesa in secondi, None oppure errore)."""
+        import time
+        ora = datetime.now(timezone.utc)
+        chiamate = []
+
+        def funzione(o):
+            attesa, errore = comportamenti[len(chiamate)]
+            chiamate.append(1)
+            numero = len(chiamate)
+            time.sleep(attesa)
+            if errore:
+                raise errore
+            return {"fine": o - timedelta(minutes=6), "t": np.array([o.timestamp() - 600] * numero),
+                    "lat": np.array([fl.LAT + 0.2] * numero), "lon": np.array([fl.LON] * numero)}
+        inizio = time.monotonic()
+        att = fl.Scaricamento(ora, funzione, secondo_dopo_s=dopo).risultato(ora, tempo_max_s=massimo)
+        return att, len(chiamate), time.monotonic() - inizio
+
+    def test_primo_veloce_un_solo_tentativo(self):
+        att, n, _ = self.prova((0, None))
+        self.assertEqual((att.disponibile, n, att.nota), (True, 1, ""))
+        self.assertNotIn("fulmini_tentativi", att.registro())
+
+    def test_primo_appeso_vale_il_secondo(self):
+        att, n, durata = self.prova((5, None), (0, None))
+        self.assertEqual((att.disponibile, n, att.conta(40)), (True, 2, 2))   # dati del secondo
+        self.assertLess(durata, 2)
+        self.assertRegex(att.registro(), r"^fulmini=2 entro 40 km.*; fulmini_tentativi=2 .riuscito il 2, 0 s.$")
+
+    def test_primo_lento_arriva_prima_del_secondo(self):
+        att, n, _ = self.prova((0.4, None), (5, None))
+        self.assertEqual((att.disponibile, n, att.conta(40)), (True, 2, 1))
+        self.assertIn("riuscito il 1", att.nota)
+
+    def test_primo_fallito_secondo_subito(self):
+        att, n, durata = self.prova((0, ConnectionError("https://segreto")), (0, None), dopo=5)
+        self.assertEqual((att.disponibile, n), (True, 2))
+        self.assertLess(durata, 2)
+
+    def test_nessun_pacchetto_non_si_ripete(self):
+        att, n, _ = self.prova((0, fl.ErroreLampi("nessun pacchetto LFL recente")))
+        self.assertEqual((n, att.motivo), (1, "errore RuntimeError: nessun pacchetto LFL recente"))
+
+    def test_entrambi_appesi_o_falliti(self):
+        att, n, durata = self.prova((5, None), (5, None), massimo=0.6)
+        self.assertEqual((n, att.registro()), (
+            2, "fulmini=non disponibili (tempo scaduto); fulmini_tentativi=2 (nessuno riuscito)"))
+        self.assertLess(durata, 2)
+        att, n, _ = self.prova((0, OSError("https://segreto")), (0, ConnectionError("https://segreto")))
+        self.assertEqual((n, att.motivo), (2, "errore ConnectionError"))
+        self.assertNotIn("segreto", att.registro())
+
+    def test_letture_netcdf_contemporanee(self):
+        import netCDF4
+        from concurrent.futures import ThreadPoolExecutor
+        ds = netCDF4.Dataset("x.nc", "w", memory=1024)
+        ds.createDimension("n", 2000)
+        for nome in ("latitude", "longitude", "flash_time"):
+            ds.createVariable(nome, "f8", ("n",))[:] = np.arange(2000) / 100
+        contenuto = bytes(ds.close())
+        with ThreadPoolExecutor(8) as ex:
+            esiti = list(ex.map(lambda _: len(fl.leggi_lampi_nc(contenuto)[0]), range(300)))
+        self.assertEqual(set(esiti), {2000})
+
+
 class MappaLampiTest(unittest.TestCase):
     def test_mappa_reale_con_lampi(self):
         from test_alert_runner import ctx_from_fixture
