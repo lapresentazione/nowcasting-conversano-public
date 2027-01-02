@@ -106,7 +106,8 @@ def testi(campo, r_st, c_st, moto=None, celle=(), lampi=0, scansione_ms=0):
             dettagli.append(f"la più vicina a {lontana[0]:.0f} km a {mv.punto_cardinale(lontana[1])}")
     if lampi:
         dettagli.append("1 lampo" if lampi == 1 else f"{lampi} lampi")
-    return {"titolo": titolo, "riga": " · ".join(dettagli), "arrivo": arrivo}
+    riga = " · ".join(dettagli)
+    return {"titolo": titolo, "riga": riga[:1].upper() + riga[1:], "arrivo": arrivo}
 
 
 def _lampi_xy(lampi, geo, r_st, c_st):

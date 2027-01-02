@@ -36,17 +36,17 @@ class TestiTest(unittest.TestCase):
     def test_pioggia_fuori_dal_cerchio(self):
         t = self._t(campo((-83, 0, 2, 4)))
         self.assertEqual(t["titolo"], "Nessuna pioggia entro 50 km")
-        self.assertEqual(t["riga"], "la più vicina a 81 km a ovest")
+        self.assertEqual(t["riga"], "La più vicina a 81 km a ovest")
 
     def test_pioggia_vicina(self):
         moto = {"velocita_kmh": 31.6, "provenienza_gradi": 225.0}
         t = self._t(campo((-10, -10, 1, 0.4), (30, 0, 2, 12.4)), moto=moto, lampi=3)
         self.assertEqual(t["titolo"], "Pioggia a 13 km a sud-ovest")
-        self.assertEqual(t["riga"], "fino a 12 mm/h · da sud-ovest a 32 km/h · 3 lampi")
+        self.assertEqual(t["riga"], "Fino a 12 mm/h · da sud-ovest a 32 km/h · 3 lampi")
 
     def test_pioggia_sulla_stazione(self):
         t = self._t(campo((0, 0, 2, 0.4)), lampi=1)
-        self.assertEqual((t["titolo"], t["riga"]), ("Pioggia sulla stazione", "fino a 0,4 mm/h · 1 lampo"))
+        self.assertEqual((t["titolo"], t["riga"]), ("Pioggia sulla stazione", "Fino a 0,4 mm/h · 1 lampo"))
 
     def test_echi_isolati(self):
         t = self._t(campo((20, 0, 0, 0.3)))
