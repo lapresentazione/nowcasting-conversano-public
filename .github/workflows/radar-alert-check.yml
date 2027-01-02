@@ -9,6 +9,8 @@ on:
       - 'alert_runner.py'
       - 'fulmini.py'
       - 'mappa.py'
+      - 'mappa_widget.py'
+      - 'test_mappa_widget.py'
       - 'test_fulmini.py'
       - 'test_alert_runner.py'
       - 'metar_watch.py'
@@ -35,6 +37,8 @@ jobs:
         run: python -m unittest -v test_alert_runner.py
       - name: Verifica attività elettrica da satellite (regola A, messaggi, mappa)
         run: python -m unittest -v test_fulmini.py
+      - name: Verifica mappa per il widget
+        run: python -m unittest -v test_mappa_widget.py
       - name: Verifica regole temporali METAR
         run: python -m unittest -v test_metar_watch.py
       - name: Valuta radar, lampi e stato in simulazione, senza inviare avvisi

@@ -796,8 +796,10 @@ class ErroriRadarTest(unittest.TestCase):
         self.orig = {n: getattr(ar, n) for n in (
             "new_session", "last_product_time", "download_raw", "observe", "read_log_text", "append_log",
             "load_state", "persist_state", "start_lightning", "send_telegram_html", "RADAR_RETRY_WAIT_S", "RadarContext",
-            "RADAR_RETRY_BUDGET_S", "download_expected")}
+            "RADAR_RETRY_BUDGET_S", "download_expected", "update_widget_map")}
         ar.RADAR_RETRY_WAIT_S = 0
+        self.mappe_widget = []
+        ar.update_widget_map = lambda args, ctx, when, att: self.mappe_widget.append(when)
 
     def tearDown(self):
         import os
@@ -959,6 +961,15 @@ class ErroriRadarTest(unittest.TestCase):
                          "fulmini=non disponibili (prova); avviso_fulmini=0; riserva=non riuscita (X)")
         self.assertEqual((self.inviati, self.salvati), ([], []))
         self.assertIn("::warning::Radar non leggibile (elenco SRI vuoto)", self.uscita.getvalue())
+
+    def test_mappa_del_widget_solo_con_il_radar(self):
+        errore, righe = self.esegui(10)
+        self.assertIsNone(errore)
+        self.assertTrue(righe)
+        self.assertEqual(self.mappe_widget, [self.scansione])   # l'ultima scansione, una volta
+        self.mappe_widget.clear()
+        self.esegui(10, self.vuoto)
+        self.assertEqual(self.mappe_widget, [])                 # guasto: resta la mappa di prima
 
     def test_registro_illeggibile_fallisce(self):
         errore, righe = self.esegui(None, self.vuoto)

@@ -136,6 +136,11 @@ Versione 6.0 (28/12/2026, su richiesta di Michele, dopo il confronto con il regi
 
 Versione 6.1 (28/12/2026, su richiesta di Michele): secondo tentativo per i dati dei fulmini
   se non arrivano entro 25 secondi (vedi fulmini.py). Regole e messaggi invariati.
+
+Versione 6.2 (02/01/2027, su richiesta di Michele): mappa per la scheda Radar del widget,
+  salvata nel ramo "mappa-widget" alla fine di ogni giro con una scansione nuova (vedi
+  mappa_widget.py). Gira dopo avvisi, stato e registro: un suo errore non li tocca e non fa
+  fallire l'esecuzione.
 """
 import argparse
 import base64
@@ -469,6 +474,17 @@ def write_log(args, rows, run_dt):
         print(f"Registro aggiornato: {log_path(run_dt)}")
     except Exception as error:
         print(f"Registro non aggiornato: {type(error).__name__}", file=sys.stderr)
+
+
+def update_widget_map(args, ctx, when, att):
+    """Mappa per il widget (v6.2): ultimo passo del giro, non solleva mai errori."""
+    try:
+        import mappa_widget
+        lampi = att.per_mappa() if att.disponibile else None
+        print(mappa_widget.aggiorna(ctx, when, lampi, os.environ.get("GITHUB_TOKEN", "").strip(),
+                                    prova=args.dry_run))
+    except Exception as error:
+        print(f"Mappa del widget non aggiornata: {type(error).__name__}", file=sys.stderr)
 
 
 # ------------------------------------------------------------- GitHub/Telegram
@@ -1338,6 +1354,7 @@ def main():
             for text in sent:
                 print("---\n" + text)
             write_log(args, rows, run_dt)
+            update_widget_map(args, ctx, latest, att)
             return
         if should_save:
             stage = "salvataggio_stato"
@@ -1348,6 +1365,7 @@ def main():
         else:
             print("Nessuna nuova notifica e nessun aggiornamento dello stato")
         write_log(args, rows, run_dt)
+        update_widget_map(args, ctx, latest, att)
     except Exception as error:
         if stage == "radar" and isinstance(error, RADAR_ERRORS):
             # v5.6: guasto del servizio radar. Le scansioni saltate si recuperano alla
